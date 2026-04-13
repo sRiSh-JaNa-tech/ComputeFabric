@@ -1,18 +1,15 @@
-from flask import Flask, request, render_template, jsonify
-from flask_cors import CORS
-import sys
-import io
-import base64
-import traceback
-import contextlib
-import uuid
-import platform
-import requests
+from imports import *
+import ast
 
 app = Flask(__name__)
 CORS(app)
 # In-memory state mimicking a Jupyter kernel
 kernel_globals = {}
+
+def _disabled_input(prompt=""):
+    raise RuntimeError("Interactive input() is disabled in remote notebook execution to prevent thread blocking.")
+
+kernel_globals['input'] = _disabled_input
 
 
 def _style_fig_for_dark_bg(fig):
@@ -32,9 +29,6 @@ def _capture_matplotlib_figures():
     """Capture all open matplotlib figures as base64 PNG strings and close them."""
     images = []
     try:
-        import matplotlib
-        matplotlib.use('Agg')  # Non-interactive backend
-        import matplotlib.pyplot as plt
 
         for fig_num in plt.get_fignums():
             fig = plt.figure(fig_num)
@@ -57,10 +51,6 @@ def _patch_plt_show(image_list):
     instead of trying to open a GUI window.
     """
     try:
-        import matplotlib
-        matplotlib.use('Agg')
-        import matplotlib.pyplot as plt
-
         original_show = plt.show
 
         def patched_show(*args, **kwargs):
@@ -110,7 +100,16 @@ def execute_code(node_id="current"):
         }
         try:
             resp = requests.post("http://localhost:5380/execute", json=payload)
+            
             resp.raise_for_status()
+            
+            # Fetch remote variables and merge into local kernel globals
+            from controllers.var_cache import get_state
+            remote_vars = get_state(node_id)
+            if remote_vars and isinstance(remote_vars, dict):
+                # Update our notebook's global state with the agent's tracked variables
+                kernel_globals.update({k: v for k, v in remote_vars.items() if not k.startswith('__')})
+                
             return jsonify(resp.json())
         except Exception as e:
             return jsonify({"error": f"CommServer Error: {str(e)}"}), 500
@@ -125,8 +124,20 @@ def execute_code(node_id="current"):
 
     try:
         with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(stderr_capture):
-            compiled_code = compile(code, "<string>", "exec")
-            exec(compiled_code, kernel_globals)
+            tree = ast.parse(code)
+            if tree.body:
+                last_node = tree.body[-1]
+                if isinstance(last_node, ast.Expr):
+                    if len(tree.body) > 1:
+                        exec_tree = ast.Module(body=tree.body[:-1], type_ignores=[])
+                        exec(compile(exec_tree, "<string>", "exec"), kernel_globals)
+                    eval_tree = ast.Expression(body=last_node.value)
+                    val = eval(compile(eval_tree, "<string>", "eval"), kernel_globals)
+                    if val is not None:
+                        print(repr(val))
+                else:
+                    compiled_code = compile(code, "<string>", "exec")
+                    exec(compiled_code, kernel_globals)
     except Exception as e:
         error_msg = traceback.format_exc()
 
@@ -137,7 +148,6 @@ def execute_code(node_id="current"):
     # Restore original plt.show()
     if original_show is not None:
         try:
-            import matplotlib.pyplot as plt
             plt.show = original_show
         except ImportError:
             pass

@@ -58,16 +58,21 @@ app.get("/available", async (req: Request, res: Response) => {
 
     const fetchId = "live-" + Date.now() + "-" + Math.random().toString(36).substring(7);
 
-    // Broadcast live spec request to all connected agents
+    const currentTime = Date.now();
+
+    // Broadcast live spec request to all connected agents (throttled to 45s)
     activeNodes.forEach(id => {
       if (nodes[id]) {
-        nodes[id].expectedSpecTask = fetchId;
-        nodes[id].liveSpecsResult = null;
-        sendToNode(id, {
-          type: "specs",
-          taskId: fetchId,
-          payload: null
-        });
+        if (!nodes[id].lastSpecRequestTime || (currentTime - nodes[id].lastSpecRequestTime > 45000)) {
+          nodes[id].expectedSpecTask = fetchId;
+          nodes[id].liveSpecsResult = null;
+          nodes[id].lastSpecRequestTime = currentTime;
+          sendToNode(id, {
+            type: "specs",
+            taskId: fetchId,
+            payload: null
+          });
+        }
       }
     });
 
@@ -82,7 +87,7 @@ app.get("/available", async (req: Request, res: Response) => {
         let allDone = true;
         
         for (const id of activeNodes) {
-          if (nodes[id] && !nodes[id].liveSpecsResult) {
+          if (nodes[id] && nodes[id].expectedSpecTask === fetchId && !nodes[id].liveSpecsResult) {
             allDone = false;
             break;
           }
@@ -139,7 +144,7 @@ app.post("/execute", async (req: Request, res: Response) => {
     }
 
     // Wait for result
-    const timeout = 10000; // 10s for execution
+    const timeout = 50000; // 50s for execution
     const interval = 100;
     let elapsed = 0;
 
@@ -161,6 +166,59 @@ app.post("/execute", async (req: Request, res: Response) => {
     }
   } catch (err) {
     res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+app.get("/get_kernel_state", async (req: Request<{ nodeId: string }>, res: Response) => {
+  const { nodeId } = req.query;
+  
+  if (!nodeId || typeof nodeId !== "string") {
+    res.status(400).json({ error: "nodeId is required and must be a string" });
+    return;
+  }
+
+  const taskId = "get_kernel_state-" + Date.now();
+
+  const msg = {
+    type: "get_kernel_state",
+    taskId: taskId,
+    payload: null
+  };
+
+  if (!nodes[nodeId]) {
+    res.status(404).json({ error: "Node not found" });
+    return;
+  }
+
+  nodes[nodeId].expectedKernelStateTask = taskId;
+  nodes[nodeId].kernelStateResult = null;
+
+  const sent = sendToNode(nodeId, msg);
+  if (!sent) {
+    res.status(500).json({ error: "Failed to send to node" });
+    return;
+  }
+
+  // Wait for result
+  const timeout = 10000; // 5s for kernel state retrieval
+  const interval = 100;
+  let elapsed = 0;
+
+  await new Promise<void>((resolve) => {
+    const timer = setInterval(() => {
+      elapsed += interval;
+      if ((nodes[nodeId] && nodes[nodeId].kernelStateResult) || elapsed >= timeout) {
+        clearInterval(timer);
+        resolve();
+      }
+    }, interval);
+  });
+
+  if (nodes[nodeId] && nodes[nodeId].kernelStateResult) {
+    res.json(nodes[nodeId].kernelStateResult);
+    nodes[nodeId].kernelStateResult = null; // Clear after use
+  } else {
+    res.status(408).json({ error: "Kernel state retrieval timed out" });
   }
 });
 
@@ -213,10 +271,19 @@ wss.on("connection", (ws) => {
         }
       }
 
-      console.log("Received:", data.type);
+      if (data.type === "result") {
+        console.log(`Task result received for ${data.nodeId}:`, data.result);
+      }
+
+      if (data.type === "kernel_state_result") {
+        if (nodes[data.nodeId] && nodes[data.nodeId].expectedKernelStateTask === data.taskId) {
+          nodes[data.nodeId].kernelStateResult = data.kernelState;
+          console.log(`Kernel state result received for ${data.nodeId}`);
+        }
+      }
 
     } catch (err) {
-      console.error("Invalid JSON:", err);
+      console.error("Invalid JSON or error:", err);
     }
   });
 
