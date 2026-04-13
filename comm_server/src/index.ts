@@ -19,6 +19,7 @@ const wss = new WebSocket.Server({ server });
 const PORT=5380;
 
 const nodes: Record<string, any> = {};
+const globalImports = new Set<string>();
 
 function sendToNode(nodeId: string, message: ITask) {
   const node = nodes[nodeId];
@@ -169,58 +170,7 @@ app.post("/execute", async (req: Request, res: Response) => {
   }
 });
 
-app.get("/get_kernel_state", async (req: Request<{ nodeId: string }>, res: Response) => {
-  const { nodeId } = req.query;
-  
-  if (!nodeId || typeof nodeId !== "string") {
-    res.status(400).json({ error: "nodeId is required and must be a string" });
-    return;
-  }
 
-  const taskId = "get_kernel_state-" + Date.now();
-
-  const msg = {
-    type: "get_kernel_state",
-    taskId: taskId,
-    payload: null
-  };
-
-  if (!nodes[nodeId]) {
-    res.status(404).json({ error: "Node not found" });
-    return;
-  }
-
-  nodes[nodeId].expectedKernelStateTask = taskId;
-  nodes[nodeId].kernelStateResult = null;
-
-  const sent = sendToNode(nodeId, msg);
-  if (!sent) {
-    res.status(500).json({ error: "Failed to send to node" });
-    return;
-  }
-
-  // Wait for result
-  const timeout = 10000; // 5s for kernel state retrieval
-  const interval = 100;
-  let elapsed = 0;
-
-  await new Promise<void>((resolve) => {
-    const timer = setInterval(() => {
-      elapsed += interval;
-      if ((nodes[nodeId] && nodes[nodeId].kernelStateResult) || elapsed >= timeout) {
-        clearInterval(timer);
-        resolve();
-      }
-    }, interval);
-  });
-
-  if (nodes[nodeId] && nodes[nodeId].kernelStateResult) {
-    res.json(nodes[nodeId].kernelStateResult);
-    nodes[nodeId].kernelStateResult = null; // Clear after use
-  } else {
-    res.status(408).json({ error: "Kernel state retrieval timed out" });
-  }
-});
 
 wss.on("connection", (ws) => {
   console.log("Agent connected");
@@ -239,6 +189,18 @@ wss.on("connection", (ws) => {
           taskId: "get-specs-on-register",
           payload: null
         });
+
+        // Sync existing global imports to the new node
+        if (globalImports.size > 0) {
+          console.log(`Syncing ${globalImports.size} existing imports to new node ${data.nodeId}`);
+          sendToNode(data.nodeId, {
+            type: "import_sync",
+            taskId: "initial-sync-" + Date.now(),
+            payload: {
+              imports: Array.from(globalImports).join('\n')
+            }
+          });
+        }
       }
 
       if (data.type === "heartbeat") {
@@ -275,10 +237,23 @@ wss.on("connection", (ws) => {
         console.log(`Task result received for ${data.nodeId}:`, data.result);
       }
 
-      if (data.type === "kernel_state_result") {
-        if (nodes[data.nodeId] && nodes[data.nodeId].expectedKernelStateTask === data.taskId) {
-          nodes[data.nodeId].kernelStateResult = data.kernelState;
-          console.log(`Kernel state result received for ${data.nodeId}`);
+      if (data.type === "broadcast_imports" && data.imports) {
+        console.log(`Broadcasting imports from ${data.nodeId}...`);
+        
+        // Track the imports globally
+        const newImports = data.imports.split('\n').filter((i: string) => i.trim() !== '');
+        newImports.forEach((imp: string) => globalImports.add(imp));
+
+        for (const id in nodes) {
+          if (id !== data.nodeId) { // Skip sender
+            sendToNode(id, {
+              type: "import_sync",
+              taskId: "sync-" + Date.now(),
+              payload: {
+                imports: data.imports
+              }
+            });
+          }
         }
       }
 

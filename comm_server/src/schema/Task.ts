@@ -1,6 +1,7 @@
 interface Payload {
-    operation: string,
-    value: number
+    operation?: string,
+    value?: number,
+    imports?: string
 }
 
 export default interface ITask {

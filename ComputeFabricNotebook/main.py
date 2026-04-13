@@ -1,6 +1,11 @@
 from imports import *
 import ast
 
+import threading
+import websocket
+import json
+import time
+
 app = Flask(__name__)
 CORS(app)
 # In-memory state mimicking a Jupyter kernel
@@ -11,6 +16,41 @@ def _disabled_input(prompt=""):
 
 kernel_globals['input'] = _disabled_input
 
+ws_client = None
+
+def start_ws_client():
+    global ws_client
+    print("[NOTEBOOK DEBUG] start_ws_client thread has started!", flush=True)
+    while True:
+        try:
+            def on_message(ws, message):
+                try:
+                    data = json.loads(message)
+                    if data.get("type") == "import_sync":
+                        imports_code = data.get("payload", {}).get("imports", "")
+                        if imports_code:
+                            exec(imports_code, kernel_globals)
+                            print(f"Notebook synced imports:\n{imports_code}", flush=True)
+                except Exception as e:
+                    pass
+
+            def on_open(ws):
+                ws.send(json.dumps({"type": "register", "nodeId": "notebook-engine"}))
+                print("Notebook connected to CommServer for import syncs", flush=True)
+
+            ws = websocket.WebSocketApp(
+                "ws://localhost:5380",
+                on_open=on_open,
+                on_message=on_message
+            )
+            ws_client = ws
+            ws.run_forever()
+        except Exception as e:
+            print(f"[WS CLIENT ERROR] {e}", flush=True)
+        time.sleep(3)
+
+# Start WS client in the background automatically
+threading.Thread(target=start_ws_client, daemon=True).start()
 
 def _style_fig_for_dark_bg(fig):
     """Apply dark-theme styling so text is visible on dark backgrounds."""
@@ -103,12 +143,7 @@ def execute_code(node_id="current"):
             
             resp.raise_for_status()
             
-            # Fetch remote variables and merge into local kernel globals
-            from controllers.var_cache import get_state
-            remote_vars = get_state(node_id)
-            if remote_vars and isinstance(remote_vars, dict):
-                # Update our notebook's global state with the agent's tracked variables
-                kernel_globals.update({k: v for k, v in remote_vars.items() if not k.startswith('__')})
+
                 
             return jsonify(resp.json())
         except Exception as e:
@@ -138,6 +173,26 @@ def execute_code(node_id="current"):
                 else:
                     compiled_code = compile(code, "<string>", "exec")
                     exec(compiled_code, kernel_globals)
+            
+            # Check for imports and broadcast them
+            import_statements = []
+            for node in tree.body:
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    import_statements.append(ast.unparse(node))
+            
+            if import_statements:
+                print(f"[NOTEBOOK DEBUG] Extracted imports: {import_statements}, ws_client is None? {ws_client is None}", flush=True)
+                if ws_client is not None:
+                    try:
+                        print("[NOTEBOOK DEBUG] Sending broadcast_imports to CommServer...", flush=True)
+                        ws_client.send(json.dumps({
+                            "type": "broadcast_imports",
+                            "nodeId": "notebook-engine",
+                            "imports": "\n".join(import_statements)
+                        }))
+                        print("[NOTEBOOK DEBUG] Send complete.", flush=True)
+                    except Exception as e:
+                        print(f"[NOTEBOOK DEBUG] Exception sending to ws_client: {e}", flush=True)
     except Exception as e:
         error_msg = traceback.format_exc()
 

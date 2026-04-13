@@ -8,8 +8,6 @@ load_dotenv()
 
 app = Flask(__name__)
 
-app.register_blueprint(storage_acc_bp, url_prefix='/kernels')
-
 # In-memory state mimicking a Jupyter kernel
 kernel_globals = {}
 
@@ -176,8 +174,18 @@ def process_queue_tasks():
                                 compiled_code = compile(code, "<string>", "exec")
                                 exec(compiled_code, kernel_globals)
                     
-                    # Save kernel state after successful execution
-                    save_kernel_state(kernel_globals, agent_id=NODE_ID)
+                    # Check for imports and broadcast them
+                    import_statements = []
+                    for node in tree.body:
+                        if isinstance(node, (ast.Import, ast.ImportFrom)):
+                            import_statements.append(ast.unparse(node))
+                    
+                    if import_statements:
+                        ws.send(json.dumps({
+                            "type": "broadcast_imports",
+                            "nodeId": NODE_ID,
+                            "imports": "\n".join(import_statements)
+                        }))
                 except Exception as e:
                     error_msg = traceback.format_exc()
                 
@@ -201,16 +209,14 @@ def process_queue_tasks():
                     "images": captured_images
                 }))
 
-            elif data.get("type") == "get_kernel_state":
-                # Load the current kernel state
-                kernel_state = load_kernel_state(agent_id=NODE_ID)
-                
-                ws.send(json.dumps({
-                    "type": "kernel_state_result",
-                    "nodeId": NODE_ID,
-                    "taskId": data.get("taskId"),
-                    "kernelState": kernel_state
-                }))
+            elif data.get("type") == "import_sync":
+                imports_code = data.get("payload", {}).get("imports", "")
+                if imports_code:
+                    try:
+                        exec(imports_code, kernel_globals)
+                        print(f"Synced imports:\n{imports_code}", flush=True)
+                    except Exception as e:
+                        print(f"Error syncing imports: {e}", flush=True)
         except Exception as e:
             print(f"Error processing task: {e}", flush=True)
 
@@ -372,8 +378,7 @@ if __name__ == "__main__":
     agent_thread = threading.Thread(target=start_agent, daemon=True)
     agent_thread.start()
     
-    # Start automatic kernel cleanup (runs daily in background)
-    schedule_kernel_cleanup()
+
     
     # Run Flask server
     port = int(os.getenv("PORT", 5000))
