@@ -19,6 +19,7 @@ const wss = new WebSocket.Server({ server });
 const PORT=5380;
 
 const nodes: Record<string, any> = {};
+const browsers = new Set<WebSocket>();
 const globalImports = new Set<string>();
 
 function sendToNode(nodeId: string, message: ITask) {
@@ -170,6 +171,24 @@ app.post("/execute", async (req: Request, res: Response) => {
   }
 });
 
+app.post("/interrupt", async (req: Request, res: Response) => {
+  try {
+    const { nodeId } = req.body;
+    if (!nodes[nodeId]) {
+      res.status(404).json({ error: "Node not found" });
+      return;
+    }
+    sendToNode(nodeId, {
+      type: "interrupt",
+      taskId: "interrupt-" + Date.now(),
+      payload: null
+    });
+    res.json({ status: "success" });
+  } catch (err) {
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
 
 
 wss.on("connection", (ws) => {
@@ -203,6 +222,11 @@ wss.on("connection", (ws) => {
         }
       }
 
+      if (data.type === "register_browser") {
+        browsers.add(ws);
+        console.log("Browser registered for live updates.");
+      }
+
       if (data.type === "heartbeat") {
         if (nodes[data.nodeId]) {
           nodes[data.nodeId].lastSeen = Date.now();
@@ -231,6 +255,16 @@ wss.on("connection", (ws) => {
           };
           console.log(`Execution result received for ${data.nodeId}`);
         }
+      }
+
+      if (data.type === "execute_output") {
+        // Relay live output to all connected browsers
+        const relayMsg = JSON.stringify(data);
+        browsers.forEach(browser => {
+          if (browser.readyState === WebSocket.OPEN) {
+            browser.send(relayMsg);
+          }
+        });
       }
 
       if (data.type === "result") {
@@ -263,7 +297,8 @@ wss.on("connection", (ws) => {
   });
 
   ws.on("close", () => {
-    console.log("Agent disconnected");
+    console.log("Connection closed");
+    browsers.delete(ws);
 
     for (const id in nodes) {
       if (nodes[id].ws === ws) {

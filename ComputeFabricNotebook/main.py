@@ -5,16 +5,147 @@ import threading
 import websocket
 import json
 import time
+import queue
+import os
 
 app = Flask(__name__)
 CORS(app)
 # In-memory state mimicking a Jupyter kernel
 kernel_globals = {}
 
-def _disabled_input(prompt=""):
-    raise RuntimeError("Interactive input() is disabled in remote notebook execution to prevent thread blocking.")
+input_lock = threading.Lock()
+input_state = {
+    "is_blocked": False,
+    "prompt": "",
+    "response": None,
+    "event": threading.Event()
+}
 
-kernel_globals['input'] = _disabled_input
+def _custom_input(prompt=""):
+    global input_state
+    with input_lock:
+        input_state["is_blocked"] = True
+        input_state["prompt"] = str(prompt)
+        input_state["response"] = None
+        input_state["event"].clear()
+    
+    input_state["event"].wait()
+    
+    with input_lock:
+        input_state["is_blocked"] = False
+        return input_state["response"]
+
+kernel_globals['input'] = _custom_input
+
+class StreamingCapture:
+    def __init__(self, ws, node_id, task_id, target_fds=[1, 2]):
+        self.ws = ws
+        self.node_id = node_id
+        self.task_id = task_id
+        self.target_fds = target_fds
+        self.pipes = {}
+        self.original_fds = {}
+        self.threads = []
+        self.stop_event = threading.Event()
+        self.output_queue = queue.Queue()
+        
+    def _read_pipe(self, pipe_read, fd_name):
+        while not self.stop_event.is_set():
+            try:
+                data = os.read(pipe_read, 4096)
+                if not data:
+                    break
+                
+                text = data.decode('utf-8', errors='replace')
+                if text:
+                    self.output_queue.put({"text": text, "stream": fd_name})
+            except Exception:
+                break
+                
+    def _send_queue(self):
+        while not self.stop_event.is_set() or not self.output_queue.empty():
+            try:
+                item = self.output_queue.get(timeout=0.1)
+                text_buffer = [item["text"]]
+                stream_type = item["stream"]
+                
+                # Batch available queue items of the same stream type
+                while not self.output_queue.empty():
+                    next_item = self.output_queue.queue[0]
+                    if next_item["stream"] == stream_type:
+                        text_buffer.append(self.output_queue.get()["text"])
+                    else:
+                        break
+                        
+                combined_text = "".join(text_buffer)
+                
+                if self.ws:
+                    try:
+                        self.ws.send(json.dumps({
+                            "type": "execute_output",
+                            "nodeId": self.node_id,
+                            "taskId": self.task_id,
+                            "data": combined_text,
+                            "stream": stream_type
+                        }))
+                    except:
+                        pass
+                
+                time.sleep(0.05) # "slowly deque" as requested
+            except queue.Empty:
+                continue
+            except Exception:
+                break
+
+    def __enter__(self):
+        self.sender_thread = threading.Thread(target=self._send_queue, daemon=True)
+        self.sender_thread.start()
+        
+        for fd in self.target_fds:
+            fd_name = "stdout" if fd == 1 else "stderr"
+            try:
+                pipe_read, pipe_write = os.pipe()
+                self.pipes[fd] = (pipe_read, pipe_write)
+                self.original_fds[fd] = os.dup(fd)
+                os.dup2(pipe_write, fd)
+                os.close(pipe_write)
+                
+                t = threading.Thread(target=self._read_pipe, args=(pipe_read, fd_name), daemon=True)
+                t.start()
+                self.threads.append(t)
+            except Exception as e:
+                print(f"Error redirecting FD {fd}: {e}")
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            import ctypes
+            if os.name == 'nt':
+                msvcrt = ctypes.cdll.msvcrt
+                msvcrt.fflush(None)
+        except:
+            pass
+            
+        time.sleep(0.1) # Give reader threads time to catch flushed output
+        self.stop_event.set()
+        
+        for fd, original in self.original_fds.items():
+            try:
+                os.dup2(original, fd)
+                os.close(original)
+            except:
+                pass
+        for fd in self.target_fds:
+            if fd in self.pipes:
+                try:
+                    os.close(self.pipes[fd][0])
+                except:
+                    pass
+        
+        if hasattr(self, 'sender_thread'):
+            self.sender_thread.join(timeout=1.0)
 
 ws_client = None
 
@@ -124,15 +255,16 @@ def getVersion():
 @app.route("/api/execute", methods=["POST"])
 @app.route("/api/execute/<node_id>", methods=["POST"])
 def execute_code(node_id="current"):
-    global kernel_globals
+    global kernel_globals, ws_client
     data = request.get_json()
     code = data.get("code", "")
+    taskId = data.get("taskId", str(uuid.uuid4()))
     
     if node_id != 'current':
         payload = {
             "type": "execute",
             "nodeId": node_id,
-            "taskId": str(uuid.uuid4()),
+            "taskId": taskId,
             "payload": {
                 "codeId": str(uuid.uuid4()),
                 "code": code
@@ -140,11 +272,7 @@ def execute_code(node_id="current"):
         }
         try:
             resp = requests.post("http://localhost:5380/execute", json=payload)
-            
             resp.raise_for_status()
-            
-
-                
             return jsonify(resp.json())
         except Exception as e:
             return jsonify({"error": f"CommServer Error: {str(e)}"}), 500
@@ -158,7 +286,11 @@ def execute_code(node_id="current"):
     original_show = _patch_plt_show(captured_images)
 
     try:
-        with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(stderr_capture):
+        # Use StreamingCapture for local execution as well
+        with contextlib.redirect_stdout(stdout_capture), \
+             contextlib.redirect_stderr(stderr_capture), \
+             StreamingCapture(ws_client, "notebook-engine", taskId):
+            
             tree = ast.parse(code)
             if tree.body:
                 last_node = tree.body[-1]
@@ -181,18 +313,15 @@ def execute_code(node_id="current"):
                     import_statements.append(ast.unparse(node))
             
             if import_statements:
-                print(f"[NOTEBOOK DEBUG] Extracted imports: {import_statements}, ws_client is None? {ws_client is None}", flush=True)
                 if ws_client is not None:
                     try:
-                        print("[NOTEBOOK DEBUG] Sending broadcast_imports to CommServer...", flush=True)
                         ws_client.send(json.dumps({
                             "type": "broadcast_imports",
                             "nodeId": "notebook-engine",
                             "imports": "\n".join(import_statements)
                         }))
-                        print("[NOTEBOOK DEBUG] Send complete.", flush=True)
                     except Exception as e:
-                        print(f"[NOTEBOOK DEBUG] Exception sending to ws_client: {e}", flush=True)
+                        pass
     except Exception as e:
         error_msg = traceback.format_exc()
 
@@ -213,6 +342,36 @@ def execute_code(node_id="current"):
         "images": captured_images
     })
 
+@app.route("/api/interrupt/<node_id>", methods=["POST"])
+def interrupt_code(node_id):
+    if node_id != 'current':
+        try:
+            resp = requests.post("http://localhost:5380/interrupt", json={"nodeId": node_id})
+            resp.raise_for_status()
+            return jsonify({"status": "sent"})
+        except Exception as e:
+            return jsonify({"error": f"CommServer Error: {str(e)}"}), 500
+    return jsonify({"error": "Cannot interrupt local execution via edge."}), 400
+
+@app.route("/api/poll_input", methods=["GET"])
+def poll_input():
+    with input_lock:
+        return jsonify({
+            "is_blocked": input_state["is_blocked"],
+            "prompt": input_state["prompt"]
+        })
+
+@app.route("/api/provide_input", methods=["POST"])
+def provide_input():
+    global input_state
+    data = request.get_json()
+    with input_lock:
+        if input_state["is_blocked"]:
+            input_state["response"] = data.get("response", "")
+            input_state["is_blocked"] = False
+            input_state["event"].set()
+            return jsonify({"status": "ok"})
+        return jsonify({"status": "not_blocked"}), 400
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=8000, debug=True)

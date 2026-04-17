@@ -8,6 +8,7 @@ let clipboardCell = null;
 let cellCounter = 0;
 let isDarkTheme = true;
 let availableAgents = [];
+let commServerWs = null;
 
 // 1. Initialization
 document.addEventListener('DOMContentLoaded', () => {
@@ -17,6 +18,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     setupKeyboardShortcuts();
     pollAgents();
+    connectCommServer();
     setInterval(pollAgents, 10000);
 });
 
@@ -245,6 +247,62 @@ function actionPasteCell() {
     showToast("Cell pasted", "success");
 }
 
+function connectCommServer() {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    // Assuming CommServer is on same host but port 5380
+    const wsUrl = `${protocol}//${window.location.hostname}:5380`;
+    
+    commServerWs = new WebSocket(wsUrl);
+    
+    commServerWs.onopen = () => {
+        commServerWs.send(JSON.stringify({ type: 'register_browser' }));
+        logAction('Connected to CommServer for live logs');
+    };
+    
+    commServerWs.onmessage = (event) => {
+        try {
+            const data = JSON.parse(event.data);
+            if (data.type === 'execute_output') {
+                appendLiveOutput(data.taskId, data.data, data.stream);
+            }
+        } catch (e) {
+            console.error("Error parsing WS message:", e);
+        }
+    };
+    
+    commServerWs.onclose = () => {
+        console.warn('CommServer WS closed. Retrying in 3s...');
+        setTimeout(connectCommServer, 3000);
+    };
+}
+
+function appendLiveOutput(taskId, text, stream) {
+    // Find cell matching taskId
+    const cell = cells.find(c => c.lastTaskId === taskId);
+    if (!cell) return;
+
+    const outputRow = document.getElementById(`output-row-${cell.id}`);
+    const outputArea = document.getElementById(`output-${cell.id}`);
+    const outPrompt = document.getElementById(`prompt-out-${cell.id}`);
+
+    outputRow.classList.remove('hidden');
+    if (!outPrompt.innerText || outPrompt.innerText === 'Out[ ]: ') {
+         outPrompt.innerText = `Out[*]:`;
+    }
+
+    let textBlock = outputArea.querySelector('.output-text');
+    if (!textBlock) {
+        textBlock = document.createElement('pre');
+        textBlock.className = 'output-text';
+        if (stream === 'stderr') textBlock.style.color = '#f87171'; // red-400
+        outputArea.appendChild(textBlock);
+    }
+    
+    textBlock.textContent += text;
+    // Auto-scroll output
+    outputArea.scrollTop = outputArea.scrollHeight;
+}
+
 // 4. Execution Engine
 async function runCell(id, advanceFocus = true, nodeId = 'current') {
     const cell = cells.find(c => c.id === id);
@@ -271,11 +329,41 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
 
     try {
         const url = nodeId === 'current' ? '/api/execute' : `/api/execute/${nodeId}`;
-        const response = await fetch(url, {
+        let executePromise = fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ code: content })
         });
+
+        let pollingInterval = null;
+        let isPolling = false;
+        
+        const pollForInput = async () => {
+            if (isPolling) return;
+            isPolling = true;
+            try {
+                const pollRes = await fetch('/api/poll_input');
+                const pollData = await pollRes.json();
+                if (pollData.is_blocked) {
+                    const userValue = window.prompt(pollData.prompt || "Python Input Requested:");
+                    const safeValue = userValue === null ? "" : userValue; // Handle 'cancel'
+                    
+                    await fetch('/api/provide_input', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ response: safeValue })
+                    });
+                }
+            } catch (e) {}
+            isPolling = false;
+        };
+
+        if (nodeId === 'current') {
+            pollingInterval = setInterval(pollForInput, 400); 
+        }
+
+        const response = await executePromise;
+        if (pollingInterval) clearInterval(pollingInterval);
         
         const data = await response.json();
         
@@ -480,6 +568,44 @@ function actionRestartClear() {
     showToast("Outputs cleared", "info");
 }
 
+function interruptActiveCell() {
+    if (!activeCellId) return;
+    const select = document.getElementById(`agent-select-${activeCellId}`);
+    if (!select) return;
+    
+    const nodeId = select.value;
+    fetch('/api/interrupt/' + nodeId, { method: 'POST' })
+       .then(res => res.json())
+       .then(res => {
+           if (res.error) showToast(res.error, "warning");
+           else showToast("Interrupt signal sent to " + nodeId, "success");
+       })
+       .catch(() => showToast("Error sending interrupt", "error"));
+}
+
+function shiftAgentSelect(direction) {
+    if (!activeCellId) return;
+    const select = document.getElementById(`agent-select-${activeCellId}`);
+    if (!select || select.options.length <= 1) {
+        showToast('No remote agents available to switch to', 'warning');
+        return;
+    }
+    
+    let idx = select.selectedIndex;
+    if (direction === 'next') {
+        idx = (idx + 1) % select.options.length;
+    } else {
+        idx = (idx - 1 + select.options.length) % select.options.length;
+    }
+    select.selectedIndex = idx;
+    select.value = select.options[idx].value;
+    select.dispatchEvent(new Event('change'));
+    
+    const label = select.options[idx].text;
+    const isLocal = select.options[idx].value === 'current';
+    showToast(`⚡ Now running on: ${label}`, isLocal ? 'info' : 'success');
+}
+
 function logAction(msg) {
     console.log(`[ComputeFabric] ${new Date().toLocaleTimeString()} - ${msg}`);
 }
@@ -500,10 +626,22 @@ function showToast(msg, type = 'info') {
 
 function setupKeyboardShortcuts() {
     document.addEventListener('keydown', (e) => {
-        // Ctrl+S
+        // Ctrl+S — Save notebook
         if ((e.ctrlKey || e.metaKey) && e.key === 's') {
             e.preventDefault();
             downloadIpynb();
+        }
+        // Ctrl+. — Switch to next agent
+        if ((e.ctrlKey || e.metaKey) && e.key === '.') {
+            e.preventDefault();
+            e.stopPropagation();
+            shiftAgentSelect('next');
+        }
+        // Ctrl+, — Switch to previous agent
+        if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+            e.preventDefault();
+            e.stopPropagation();
+            shiftAgentSelect('prev');
         }
     });
 }
@@ -517,7 +655,7 @@ async function fetchAndShowAgents() {
         if (!response.ok) throw new Error("Failed to fetch");
         const json = await response.json();
         
-        const agents = json.agents || [];
+        const agents = (json.agents || []).filter(a => a.nodeId !== 'notebook-engine');
         showAgentsModal(agents);
     } catch (err) {
         console.error(err);
@@ -678,7 +816,7 @@ async function pollAgents() {
         const response = await fetch('http://localhost:5380/available');
         if (response.ok) {
             const json = await response.json();
-            availableAgents = json.agents || [];
+            availableAgents = (json.agents || []).filter(a => a.nodeId !== 'notebook-engine');
             updateAllAgentDropdowns();
         }
     } catch (e) {
