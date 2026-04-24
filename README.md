@@ -54,6 +54,3 @@ python main.py
 | **Ctrl + .** | Switch current cell to the **next** available agent |
 | **Ctrl + ,** | Switch current cell to the **previous** available agent |
 | **Ctrl + S** | Save the current notebook state (JSON) |
-
-## 🛡️ License
-This project is built for the "Advanced Agentic Coding" research at Google DeepMind.
