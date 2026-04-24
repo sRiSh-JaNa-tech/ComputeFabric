@@ -10,6 +10,11 @@ import os
 
 app = Flask(__name__)
 CORS(app)
+
+import logging
+log = logging.getLogger('werkzeug')
+log.setLevel(logging.ERROR)
+
 # In-memory state mimicking a Jupyter kernel
 kernel_globals = {}
 
@@ -33,7 +38,9 @@ def _custom_input(prompt=""):
     
     with input_lock:
         input_state["is_blocked"] = False
-        return input_state["response"]
+        resp = input_state["response"]
+        print(f"{prompt}{resp}")
+        return resp
 
 kernel_globals['input'] = _custom_input
 

@@ -325,6 +325,10 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
     const outputArea = document.getElementById(`output-${id}`);
     
     inPrompt.innerText = 'In [*]:';
+    outPrompt.innerText = '';
+    outputArea.innerHTML = '';
+    outputArea.className = 'output-area';
+    outputRow.classList.add('hidden');
     document.getElementById('kernel-status').style.backgroundColor = '#eab308'; // yellow
 
     try {
@@ -340,18 +344,35 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
         
         const pollForInput = async () => {
             if (isPolling) return;
+            if (document.getElementById(`kernel-input-${id}`)) return; // already waiting for user input
             isPolling = true;
             try {
                 const pollRes = await fetch('/api/poll_input');
                 const pollData = await pollRes.json();
                 if (pollData.is_blocked) {
-                    const userValue = window.prompt(pollData.prompt || "Python Input Requested:");
-                    const safeValue = userValue === null ? "" : userValue; // Handle 'cancel'
+                    const inputContainer = document.createElement('div');
+                    inputContainer.className = 'flex items-center gap-2 mt-2 w-full text-[13px] font-mono text-jupyter-text';
+                    inputContainer.id = `kernel-input-${id}`;
+                    inputContainer.innerHTML = `
+                        <span class="text-rose-400 font-medium whitespace-pre">${pollData.prompt || ''}</span>
+                        <input type="text" class="flex-1 bg-jupyter-panel border border-jupyter-border/50 rounded px-2 py-1 outline-none focus:border-jupyter-accent focus:ring-1 focus:ring-jupyter-accent" id="kernel-input-box-${id}" autocomplete="off" />
+                    `;
+                    outputRow.classList.remove('hidden');
+                    outputArea.appendChild(inputContainer);
                     
-                    await fetch('/api/provide_input', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ response: safeValue })
+                    const inputBox = document.getElementById(`kernel-input-box-${id}`);
+                    inputBox.focus();
+                    
+                    inputBox.addEventListener('keydown', async (e) => {
+                        if (e.key === 'Enter') {
+                            const val = inputBox.value;
+                            inputContainer.remove();
+                            await fetch('/api/provide_input', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ response: val })
+                            });
+                        }
                     });
                 }
             } catch (e) {}
@@ -409,6 +430,8 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
         } else {
             outputRow.classList.add('hidden');
         }
+        
+        cell.lastResult = data;
     } catch (err) {
         console.error(err);
         inPrompt.innerText = `In [ ]:`;
@@ -418,6 +441,7 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
         showToast("Execution failed", "error");
     } finally {
         document.getElementById('kernel-status').style.backgroundColor = '#22c55e'; // green
+        saveBuffer();
     }
 
     if (advanceFocus) advanceToNextCell(id);
