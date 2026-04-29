@@ -8,6 +8,7 @@ let clipboardCell = null;
 let cellCounter = 0;
 let isDarkTheme = true;
 let availableAgents = [];
+let commServerWs = null;
 
 // 1. Initialization
 document.addEventListener('DOMContentLoaded', () => {
@@ -17,6 +18,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     setupKeyboardShortcuts();
     pollAgents();
+    connectCommServer();
     setInterval(pollAgents, 10000);
 });
 
@@ -245,6 +247,62 @@ function actionPasteCell() {
     showToast("Cell pasted", "success");
 }
 
+function connectCommServer() {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    // Assuming CommServer is on same host but port 5380
+    const wsUrl = `${protocol}//${window.location.hostname}:5380`;
+    
+    commServerWs = new WebSocket(wsUrl);
+    
+    commServerWs.onopen = () => {
+        commServerWs.send(JSON.stringify({ type: 'register_browser' }));
+        logAction('Connected to CommServer for live logs');
+    };
+    
+    commServerWs.onmessage = (event) => {
+        try {
+            const data = JSON.parse(event.data);
+            if (data.type === 'execute_output') {
+                appendLiveOutput(data.taskId, data.data, data.stream);
+            }
+        } catch (e) {
+            console.error("Error parsing WS message:", e);
+        }
+    };
+    
+    commServerWs.onclose = () => {
+        console.warn('CommServer WS closed. Retrying in 3s...');
+        setTimeout(connectCommServer, 3000);
+    };
+}
+
+function appendLiveOutput(taskId, text, stream) {
+    // Find cell matching taskId
+    const cell = cells.find(c => c.lastTaskId === taskId);
+    if (!cell) return;
+
+    const outputRow = document.getElementById(`output-row-${cell.id}`);
+    const outputArea = document.getElementById(`output-${cell.id}`);
+    const outPrompt = document.getElementById(`prompt-out-${cell.id}`);
+
+    outputRow.classList.remove('hidden');
+    if (!outPrompt.innerText || outPrompt.innerText === 'Out[ ]: ') {
+         outPrompt.innerText = `Out[*]:`;
+    }
+
+    let textBlock = outputArea.querySelector('.output-text');
+    if (!textBlock) {
+        textBlock = document.createElement('pre');
+        textBlock.className = 'output-text';
+        if (stream === 'stderr') textBlock.style.color = '#f87171'; // red-400
+        outputArea.appendChild(textBlock);
+    }
+    
+    textBlock.textContent += text;
+    // Auto-scroll output
+    outputArea.scrollTop = outputArea.scrollHeight;
+}
+
 // 4. Execution Engine
 async function runCell(id, advanceFocus = true, nodeId = 'current') {
     const cell = cells.find(c => c.id === id);
@@ -267,15 +325,66 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
     const outputArea = document.getElementById(`output-${id}`);
     
     inPrompt.innerText = 'In [*]:';
+    outPrompt.innerText = '';
+    outputArea.innerHTML = '';
+    outputArea.className = 'output-area';
+    outputRow.classList.add('hidden');
     document.getElementById('kernel-status').style.backgroundColor = '#eab308'; // yellow
 
     try {
         const url = nodeId === 'current' ? '/api/execute' : `/api/execute/${nodeId}`;
-        const response = await fetch(url, {
+        let executePromise = fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ code: content })
         });
+
+        let pollingInterval = null;
+        let isPolling = false;
+        
+        const pollForInput = async () => {
+            if (isPolling) return;
+            if (document.getElementById(`kernel-input-${id}`)) return; // already waiting for user input
+            isPolling = true;
+            try {
+                const pollRes = await fetch('/api/poll_input');
+                const pollData = await pollRes.json();
+                if (pollData.is_blocked) {
+                    const inputContainer = document.createElement('div');
+                    inputContainer.className = 'flex items-center gap-2 mt-2 w-full text-[13px] font-mono text-jupyter-text';
+                    inputContainer.id = `kernel-input-${id}`;
+                    inputContainer.innerHTML = `
+                        <span class="text-rose-400 font-medium whitespace-pre">${pollData.prompt || ''}</span>
+                        <input type="text" class="flex-1 bg-jupyter-panel border border-jupyter-border/50 rounded px-2 py-1 outline-none focus:border-jupyter-accent focus:ring-1 focus:ring-jupyter-accent" id="kernel-input-box-${id}" autocomplete="off" />
+                    `;
+                    outputRow.classList.remove('hidden');
+                    outputArea.appendChild(inputContainer);
+                    
+                    const inputBox = document.getElementById(`kernel-input-box-${id}`);
+                    inputBox.focus();
+                    
+                    inputBox.addEventListener('keydown', async (e) => {
+                        if (e.key === 'Enter') {
+                            const val = inputBox.value;
+                            inputContainer.remove();
+                            await fetch('/api/provide_input', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ response: val })
+                            });
+                        }
+                    });
+                }
+            } catch (e) {}
+            isPolling = false;
+        };
+
+        if (nodeId === 'current') {
+            pollingInterval = setInterval(pollForInput, 400); 
+        }
+
+        const response = await executePromise;
+        if (pollingInterval) clearInterval(pollingInterval);
         
         const data = await response.json();
         
@@ -321,6 +430,8 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
         } else {
             outputRow.classList.add('hidden');
         }
+        
+        cell.lastResult = data;
     } catch (err) {
         console.error(err);
         inPrompt.innerText = `In [ ]:`;
@@ -330,6 +441,7 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
         showToast("Execution failed", "error");
     } finally {
         document.getElementById('kernel-status').style.backgroundColor = '#22c55e'; // green
+        saveBuffer();
     }
 
     if (advanceFocus) advanceToNextCell(id);
@@ -480,6 +592,44 @@ function actionRestartClear() {
     showToast("Outputs cleared", "info");
 }
 
+function interruptActiveCell() {
+    if (!activeCellId) return;
+    const select = document.getElementById(`agent-select-${activeCellId}`);
+    if (!select) return;
+    
+    const nodeId = select.value;
+    fetch('/api/interrupt/' + nodeId, { method: 'POST' })
+       .then(res => res.json())
+       .then(res => {
+           if (res.error) showToast(res.error, "warning");
+           else showToast("Interrupt signal sent to " + nodeId, "success");
+       })
+       .catch(() => showToast("Error sending interrupt", "error"));
+}
+
+function shiftAgentSelect(direction) {
+    if (!activeCellId) return;
+    const select = document.getElementById(`agent-select-${activeCellId}`);
+    if (!select || select.options.length <= 1) {
+        showToast('No remote agents available to switch to', 'warning');
+        return;
+    }
+    
+    let idx = select.selectedIndex;
+    if (direction === 'next') {
+        idx = (idx + 1) % select.options.length;
+    } else {
+        idx = (idx - 1 + select.options.length) % select.options.length;
+    }
+    select.selectedIndex = idx;
+    select.value = select.options[idx].value;
+    select.dispatchEvent(new Event('change'));
+    
+    const label = select.options[idx].text;
+    const isLocal = select.options[idx].value === 'current';
+    showToast(`⚡ Now running on: ${label}`, isLocal ? 'info' : 'success');
+}
+
 function logAction(msg) {
     console.log(`[ComputeFabric] ${new Date().toLocaleTimeString()} - ${msg}`);
 }
@@ -500,10 +650,22 @@ function showToast(msg, type = 'info') {
 
 function setupKeyboardShortcuts() {
     document.addEventListener('keydown', (e) => {
-        // Ctrl+S
+        // Ctrl+S — Save notebook
         if ((e.ctrlKey || e.metaKey) && e.key === 's') {
             e.preventDefault();
             downloadIpynb();
+        }
+        // Ctrl+. — Switch to next agent
+        if ((e.ctrlKey || e.metaKey) && e.key === '.') {
+            e.preventDefault();
+            e.stopPropagation();
+            shiftAgentSelect('next');
+        }
+        // Ctrl+, — Switch to previous agent
+        if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+            e.preventDefault();
+            e.stopPropagation();
+            shiftAgentSelect('prev');
         }
     });
 }
@@ -517,7 +679,7 @@ async function fetchAndShowAgents() {
         if (!response.ok) throw new Error("Failed to fetch");
         const json = await response.json();
         
-        const agents = json.agents || [];
+        const agents = (json.agents || []).filter(a => a.nodeId !== 'notebook-engine');
         showAgentsModal(agents);
     } catch (err) {
         console.error(err);
@@ -534,7 +696,7 @@ function showAgentsModal(agents) {
     modal.className = 'fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-6 overflow-y-auto font-sans opacity-0 transition-opacity duration-300';
     
     let html = `
-        <div class="bg-jupyter-panel border border-jupyter-border rounded-xl shadow-2xl w-full max-w-4xl max-h-[85vh] flex flex-col transform scale-95 transition-transform duration-300 m-auto mt-20" id="agents-modal-box">
+        <div class="bg-jupyter-panel border border-jupyter-border rounded-xl shadow-2xl w-full max-w-6xl max-h-[90vh] flex flex-col transform scale-95 transition-transform duration-300 m-auto mt-10" id="agents-modal-box">
             <div class="flex items-center justify-between px-6 py-4 border-b border-jupyter-border bg-jupyter-panel/90 rounded-t-xl sticky top-0 z-10 backdrop-blur-md shrink-0">
                 <div class="flex items-center gap-3">
                     <div class="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
@@ -569,7 +731,7 @@ function showAgentsModal(agents) {
             const lastSeenDate = new Date(agent.lastSeen || Date.now()).toLocaleTimeString();
 
             html += `
-                <div class="bg-jupyter-bg/50 border border-jupyter-border/50 rounded-xl overflow-hidden hover:border-jupyter-accent/40 transition-colors shadow-sm group">
+                <div class="bg-jupyter-bg/50 border border-jupyter-border/50 rounded-xl overflow-hidden hover:border-jupyter-accent/40 transition-colors shadow-sm group shrink-0">
                         <div class="bg-jupyter-panel/50 px-4 py-3 border-b border-jupyter-border/50 flex justify-between items-center">
                             <div class="flex items-center gap-3">
                                 <span class="w-2.5 h-2.5 rounded-full bg-emerald-500 shadow-[0_0_8px_#10b981]"></span>
@@ -605,13 +767,11 @@ function showAgentsModal(agents) {
                         <div class="bg-jupyter-panel/30 border border-jupyter-border/30 rounded-lg p-3">
                             <div class="text-xs text-jupyter-textMuted font-medium uppercase tracking-wider mb-2 flex items-center gap-2">
                                 <svg class="w-3.5 h-3.5 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"></path></svg>
-                                Memory (RAM)
+                                Memory (RAM) / Storage
                             </div>
                             <p class="text-white/80 font-medium">${ram.total ? Math.round(ram.total / (1024 ** 3)) + ' GB Total' : 'Unknown'}</p>
                             <p class="text-jupyter-textMuted mt-1">${ram.free ? Math.round(ram.free / (1024 ** 3)) + ' GB Free' : 'Unknown'}</p>
-                        </div>
-                        
-                            <p class="text-jupyter-textMuted mt-1">${disk.size ? Math.round(disk.size / (1024 ** 3)) + ' GB Capacity' : 'Unknown (' + (disk.type || 'Drive') + ')'}</p>
+                            <p class="text-jupyter-textMuted mt-1 border-t border-jupyter-border/50 pt-1 mt-2">${disk.size ? Math.round(disk.size / (1024 ** 3)) + ' GB Disk' : 'Unknown (' + (disk.type || 'Drive') + ')'}</p>
                         </div>
 
                         <div class="bg-jupyter-panel/30 border border-jupyter-border/30 rounded-lg p-3">
@@ -680,7 +840,7 @@ async function pollAgents() {
         const response = await fetch('http://localhost:5380/available');
         if (response.ok) {
             const json = await response.json();
-            availableAgents = json.agents || [];
+            availableAgents = (json.agents || []).filter(a => a.nodeId !== 'notebook-engine');
             updateAllAgentDropdowns();
         }
     } catch (e) {
@@ -880,6 +1040,123 @@ async function downloadIpynb(isSaveAs = false) {
         if (err.name !== 'AbortError') {
             console.error(err);
             showToast("Failed to save notebook", "error");
+        }
+    }
+}
+
+async function processNotebookFile(file) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = (event) => {
+            try {
+                const notebook = JSON.parse(event.target.result);
+                if (!notebook.cells) throw new Error("Invalid notebook format");
+
+                // Clear existing cells
+                document.getElementById('notebook-container').innerHTML = '';
+                cells = [];
+                cellCounter = 0;
+                activeCellId = null;
+
+                notebook.cells.forEach(c => {
+                    const type = c.cell_type === 'markdown' ? 'markdown' : 'code';
+                    const source = Array.isArray(c.source) ? c.source.join('') : (c.source || '');
+                    const executionCount = c.execution_count || null;
+                    const lastAgent = (c.metadata && c.metadata.computefabric_agent) ? c.metadata.computefabric_agent : "current";
+                    
+                    const cellState = {
+                        id: `cell-${++cellCounter}`,
+                        type: type,
+                        content: source,
+                        executionCount: executionCount,
+                        lastAgent: lastAgent,
+                        lastResult: null
+                    };
+
+                    if (type === 'code' && c.outputs && c.outputs.length > 0) {
+                        cellState.lastResult = { output: '', error: null, images: [] };
+                        c.outputs.forEach(out => {
+                            if (out.output_type === 'error') {
+                                cellState.lastResult.error = (out.traceback || []).join('\n') || out.evalue;
+                            } else if (out.output_type === 'stream') {
+                                cellState.lastResult.output += (Array.isArray(out.text) ? out.text.join('') : out.text);
+                            } else if (out.output_type === 'execute_result' || out.output_type === 'display_data') {
+                                if (out.data && out.data['image/png']) {
+                                    cellState.lastResult.images.push(out.data['image/png']);
+                                }
+                                if (out.data && out.data['text/plain']) {
+                                    cellState.lastResult.output += (Array.isArray(out.data['text/plain']) ? out.data['text/plain'].join('') : out.data['text/plain']) + '\n';
+                                }
+                            }
+                        });
+                    }
+
+                    addCell(-1, type, source, cellState);
+                });
+
+                if (cells.length === 0) {
+                    addCell();
+                }
+
+                showToast("Notebook loaded successfully", "success");
+                logAction(`Opened notebook: ${file.name}`);
+                updateNotebookTitle(file.name);
+                saveBuffer();
+                resolve();
+
+            } catch (err) {
+                console.error(err);
+                showToast("Error loading notebook file", "error");
+                reject(err);
+            }
+        };
+        reader.readAsText(file);
+    });
+}
+
+async function openNotebook() {
+    if (cells.length > 1 || (cells.length === 1 && cells[0].editor.getValue().trim() !== '')) {
+        if (!confirm("Are you sure you want to open a new notebook? Any unsaved changes will be lost.")) {
+            return;
+        }
+    }
+
+    try {
+        if ('showOpenFilePicker' in window) {
+            const [fileHandle] = await window.showOpenFilePicker({
+                types: [{
+                    description: 'Jupyter Notebook',
+                    accept: { 'application/x-ipynb+json': ['.ipynb'] },
+                }],
+            });
+            currentFileHandle = fileHandle;
+            const file = await fileHandle.getFile();
+            await processNotebookFile(file);
+        } else {
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = '.ipynb';
+            input.onchange = async (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                currentFileHandle = null;
+                await processNotebookFile(file);
+            };
+            input.click();
+        }
+    } catch (err) {
+        if (err.name !== 'AbortError') {
+            console.error(err);
+            showToast("Failed to open notebook", "error");
+        }
+    }
+}
+
+function updateNotebookTitle(fileName) {
+    const titleVars = document.querySelectorAll('.text-jupyter-textMuted.font-normal');
+    for (const span of titleVars) {
+        if (span.innerText.includes('.ipynb')) {
+            span.innerText = fileName;
         }
     }
 }

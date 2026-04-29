@@ -19,6 +19,8 @@ const wss = new WebSocket.Server({ server });
 const PORT=5380;
 
 const nodes: Record<string, any> = {};
+const browsers = new Set<WebSocket>();
+const globalImports = new Set<string>();
 
 function sendToNode(nodeId: string, message: ITask) {
   const node = nodes[nodeId];
@@ -58,16 +60,21 @@ app.get("/available", async (req: Request, res: Response) => {
 
     const fetchId = "live-" + Date.now() + "-" + Math.random().toString(36).substring(7);
 
-    // Broadcast live spec request to all connected agents
+    const currentTime = Date.now();
+
+    // Broadcast live spec request to all connected agents (throttled to 45s)
     activeNodes.forEach(id => {
       if (nodes[id]) {
-        nodes[id].expectedSpecTask = fetchId;
-        nodes[id].liveSpecsResult = null;
-        sendToNode(id, {
-          type: "specs",
-          taskId: fetchId,
-          payload: null
-        });
+        if (!nodes[id].lastSpecRequestTime || (currentTime - nodes[id].lastSpecRequestTime > 45000)) {
+          nodes[id].expectedSpecTask = fetchId;
+          nodes[id].liveSpecsResult = null;
+          nodes[id].lastSpecRequestTime = currentTime;
+          sendToNode(id, {
+            type: "specs",
+            taskId: fetchId,
+            payload: null
+          });
+        }
       }
     });
 
@@ -82,7 +89,7 @@ app.get("/available", async (req: Request, res: Response) => {
         let allDone = true;
         
         for (const id of activeNodes) {
-          if (nodes[id] && !nodes[id].liveSpecsResult) {
+          if (nodes[id] && nodes[id].expectedSpecTask === fetchId && !nodes[id].liveSpecsResult) {
             allDone = false;
             break;
           }
@@ -139,7 +146,7 @@ app.post("/execute", async (req: Request, res: Response) => {
     }
 
     // Wait for result
-    const timeout = 10000; // 10s for execution
+    const timeout = 50000; // 50s for execution
     const interval = 100;
     let elapsed = 0;
 
@@ -164,6 +171,26 @@ app.post("/execute", async (req: Request, res: Response) => {
   }
 });
 
+app.post("/interrupt", async (req: Request, res: Response) => {
+  try {
+    const { nodeId } = req.body;
+    if (!nodes[nodeId]) {
+      res.status(404).json({ error: "Node not found" });
+      return;
+    }
+    sendToNode(nodeId, {
+      type: "interrupt",
+      taskId: "interrupt-" + Date.now(),
+      payload: null
+    });
+    res.json({ status: "success" });
+  } catch (err) {
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+
+
 wss.on("connection", (ws) => {
   console.log("Agent connected");
 
@@ -181,6 +208,23 @@ wss.on("connection", (ws) => {
           taskId: "get-specs-on-register",
           payload: null
         });
+
+        // Sync existing global imports to the new node
+        if (globalImports.size > 0) {
+          console.log(`Syncing ${globalImports.size} existing imports to new node ${data.nodeId}`);
+          sendToNode(data.nodeId, {
+            type: "import_sync",
+            taskId: "initial-sync-" + Date.now(),
+            payload: {
+              imports: Array.from(globalImports).join('\n')
+            }
+          });
+        }
+      }
+
+      if (data.type === "register_browser") {
+        browsers.add(ws);
+        console.log("Browser registered for live updates.");
       }
 
       if (data.type === "heartbeat") {
@@ -213,15 +257,48 @@ wss.on("connection", (ws) => {
         }
       }
 
-      console.log("Received:", data.type);
+      if (data.type === "execute_output") {
+        // Relay live output to all connected browsers
+        const relayMsg = JSON.stringify(data);
+        browsers.forEach(browser => {
+          if (browser.readyState === WebSocket.OPEN) {
+            browser.send(relayMsg);
+          }
+        });
+      }
+
+      if (data.type === "result") {
+        console.log(`Task result received for ${data.nodeId}:`, data.result);
+      }
+
+      if (data.type === "broadcast_imports" && data.imports) {
+        console.log(`Broadcasting imports from ${data.nodeId}...`);
+        
+        // Track the imports globally
+        const newImports = data.imports.split('\n').filter((i: string) => i.trim() !== '');
+        newImports.forEach((imp: string) => globalImports.add(imp));
+
+        for (const id in nodes) {
+          if (id !== data.nodeId) { // Skip sender
+            sendToNode(id, {
+              type: "import_sync",
+              taskId: "sync-" + Date.now(),
+              payload: {
+                imports: data.imports
+              }
+            });
+          }
+        }
+      }
 
     } catch (err) {
-      console.error("Invalid JSON:", err);
+      console.error("Invalid JSON or error:", err);
     }
   });
 
   ws.on("close", () => {
-    console.log("Agent disconnected");
+    console.log("Connection closed");
+    browsers.delete(ws);
 
     for (const id in nodes) {
       if (nodes[id].ws === ws) {

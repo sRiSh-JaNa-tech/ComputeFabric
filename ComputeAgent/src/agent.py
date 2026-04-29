@@ -1,28 +1,142 @@
-import os
-import json
-import time
-import threading
-import requests
-import uuid
-import contextlib
-import traceback
-import io
-import base64
-import websocket
-from flask import Flask, jsonify, render_template_string
-from dotenv import load_dotenv
-from cust_func.get_specs import get_system_info
-from waitress import serve
+import secrets
+import ast
+import queue
+
+from imports import *
 
 load_dotenv()
 
+agent_log_fd = os.dup(1)
+def agent_log(*args, **kwargs):
+    msg = " ".join(map(str, args))
+    try:
+        os.write(agent_log_fd, (msg + '\n').encode('utf-8'))
+    except:
+        pass
+
 app = Flask(__name__)
 
+# In-memory state mimicking a Jupyter kernel
 kernel_globals = {}
 
-#Hello World
+def _disabled_input(prompt=""):
+    raise RuntimeError("Interactive input() is disabled in remote notebook execution to prevent thread blocking.")
 
-NODE_ID = "node-1"
+kernel_globals['input'] = _disabled_input
+
+class StreamingCapture:
+    def __init__(self, ws, node_id, task_id, target_fds=[1, 2]):
+        self.ws = ws
+        self.node_id = node_id
+        self.task_id = task_id
+        self.target_fds = target_fds
+        self.pipes = {}
+        self.original_fds = {}
+        self.threads = []
+        self.stop_event = threading.Event()
+        self.output_queue = queue.Queue()
+        
+    def _read_pipe(self, pipe_read, fd_name):
+        while not self.stop_event.is_set():
+            try:
+                data = os.read(pipe_read, 4096)
+                if not data:
+                    break
+                
+                text = data.decode('utf-8', errors='replace')
+                if text:
+                    self.output_queue.put({"text": text, "stream": fd_name})
+            except Exception:
+                break
+                
+    def _send_queue(self):
+        while not self.stop_event.is_set() or not self.output_queue.empty():
+            try:
+                item = self.output_queue.get(timeout=0.1)
+                text_buffer = [item["text"]]
+                stream_type = item["stream"]
+                
+                # Batch available queue items of the same stream type
+                while not self.output_queue.empty():
+                    next_item = self.output_queue.queue[0]
+                    if next_item["stream"] == stream_type:
+                        text_buffer.append(self.output_queue.get()["text"])
+                    else:
+                        break
+                        
+                combined_text = "".join(text_buffer)
+                
+                if self.ws:
+                    try:
+                        self.ws.send(json.dumps({
+                            "type": "execute_output",
+                            "nodeId": self.node_id,
+                            "taskId": self.task_id,
+                            "data": combined_text,
+                            "stream": stream_type
+                        }))
+                    except:
+                        pass
+                
+                time.sleep(0.05) # "slowly deque" as requested
+            except queue.Empty:
+                continue
+            except Exception:
+                break
+
+    def __enter__(self):
+        self.sender_thread = threading.Thread(target=self._send_queue, daemon=True)
+        self.sender_thread.start()
+        
+        for fd in self.target_fds:
+            fd_name = "stdout" if fd == 1 else "stderr"
+            try:
+                pipe_read, pipe_write = os.pipe()
+                self.pipes[fd] = (pipe_read, pipe_write)
+                self.original_fds[fd] = os.dup(fd)
+                os.dup2(pipe_write, fd)
+                os.close(pipe_write) # the FD 'fd' now holds the write end
+                
+                t = threading.Thread(target=self._read_pipe, args=(pipe_read, fd_name), daemon=True)
+                t.start()
+                self.threads.append(t)
+            except Exception as e:
+                agent_log(f"Error redirecting FD {fd}: {e}")
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        # Flush buffers
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            import ctypes
+            if os.name == 'nt':
+                msvcrt = ctypes.cdll.msvcrt
+                msvcrt.fflush(None)
+        except:
+            pass
+            
+        time.sleep(0.1) # Give reader threads a tiny bit to read flushed data
+        self.stop_event.set()
+        
+        for fd, original in self.original_fds.items():
+            try:
+                os.dup2(original, fd)
+                os.close(original)
+            except:
+                pass
+
+        for fd in self.target_fds:
+            if fd in self.pipes:
+                try:
+                    os.close(self.pipes[fd][0])
+                except:
+                    pass
+        
+        if hasattr(self, 'sender_thread'):
+            self.sender_thread.join(timeout=1.0)
+
+NODE_ID = ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8))
 REGISTRY_URL = "https://computefabric.onrender.com/getConn/Capybara_34"
 
 def _style_fig_for_dark_bg(fig):
@@ -43,10 +157,6 @@ def _capture_matplotlib_figures():
     """Capture all open matplotlib figures as base64 PNG strings and close them."""
     images = []
     try:
-        import matplotlib
-        matplotlib.use('Agg')  # Non-interactive backend
-        import matplotlib.pyplot as plt
-
         for fig_num in plt.get_fignums():
             fig = plt.figure(fig_num)
             _style_fig_for_dark_bg(fig)
@@ -68,10 +178,6 @@ def _patch_plt_show(image_list):
     instead of trying to open a GUI window.
     """
     try:
-        import matplotlib
-        matplotlib.use('Agg')
-        import matplotlib.pyplot as plt
-
         original_show = plt.show
 
         def patched_show(*args, **kwargs):
@@ -98,12 +204,15 @@ class AgentState:
         self.server_url = None
         self.retry_count = 0
         self.last_heartbeat = None
+        self.active_ws = None
 
 state = AgentState()
+task_queue = queue.Queue()
+TASK_THREAD_ID = None
 
 def connect_host():
     """Fetch server URL from registry."""
-    print(f"Fetching server info from {REGISTRY_URL}...")
+    agent_log(f"Fetching server info from {REGISTRY_URL}...")
     response = requests.get(REGISTRY_URL)
     response.raise_for_status()
     data = response.json()
@@ -120,6 +229,127 @@ def connect_host():
         
     return server_url
 
+def process_queue_tasks():
+    global kernel_globals, TASK_THREAD_ID
+    TASK_THREAD_ID = threading.get_ident()
+    while True:
+        data = task_queue.get()
+        if data is None:
+            continue
+        try:
+            ws = state.active_ws
+            if not ws or not state.is_connected:
+                agent_log(f"Skipping task, ws closed: {data.get('type')}")
+                continue
+            
+            agent_log(f"Executing: {data.get('type')}")
+
+            if data.get("type") == "task":
+                # Original logic: result = value * 2
+                payload = data.get("payload") or {}
+                value = payload.get("value", 0)
+                result = value * 2
+                
+                ws.send(json.dumps({
+                    "type": "result",
+                    "nodeId": NODE_ID,
+                    "taskId": data.get("taskId"),
+                    "result": result
+                }))
+                
+            elif data.get("type") == "specs":
+                from cust_func.get_specs import get_system_info
+                specs = get_system_info()
+                ws.send(json.dumps({
+                    "type": "specs_result",
+                    "nodeId": NODE_ID,
+                    "taskId": data.get("taskId"),
+                    "specs": specs
+                }))
+
+            elif data.get("type") == "execute":
+                stdout_capture = io.StringIO()
+                stderr_capture = io.StringIO()
+                error_msg = None
+                captured_images = []
+                
+                taskId = data.get("taskId")
+                payload = data.get("payload") or {}
+                code = payload.get("code", "")
+
+                # Patch plt.show() before execution
+                original_show = _patch_plt_show(captured_images)
+
+                try:
+                    # Use both sys.stdout redirection and FD redirection
+                    with contextlib.redirect_stdout(stdout_capture), \
+                         contextlib.redirect_stderr(stderr_capture), \
+                         StreamingCapture(ws, NODE_ID, taskId):
+                        
+                        tree = ast.parse(code)
+                        if tree.body:
+                            last_node = tree.body[-1]
+                            if isinstance(last_node, ast.Expr):
+                                if len(tree.body) > 1:
+                                    exec_tree = ast.Module(body=tree.body[:-1], type_ignores=[])
+                                    exec(compile(exec_tree, "<string>", "exec"), kernel_globals)
+                                eval_tree = ast.Expression(body=last_node.value)
+                                val = eval(compile(eval_tree, "<string>", "eval"), kernel_globals)
+                                if val is not None:
+                                    print(repr(val))
+                            else:
+                                compiled_code = compile(code, "<string>", "exec")
+                                exec(compiled_code, kernel_globals)
+                    
+                    # Check for imports and broadcast them
+                    import_statements = []
+                    for node in tree.body:
+                        if isinstance(node, (ast.Import, ast.ImportFrom)):
+                            import_statements.append(ast.unparse(node))
+                    
+                    if import_statements:
+                        ws.send(json.dumps({
+                            "type": "broadcast_imports",
+                            "nodeId": NODE_ID,
+                            "imports": "\n".join(import_statements)
+                        }))
+                except KeyboardInterrupt:
+                    error_msg = "Execution interrupted by user (KeyboardInterrupt)"
+                    agent_log("Execution interrupted.")
+                except Exception as e:
+                    error_msg = traceback.format_exc()
+                
+                # Auto-capture any remaining open figures not captured by plt.show()
+                remaining = _capture_matplotlib_figures()
+                captured_images.extend(remaining)
+
+                # Restore original plt.show()
+                if original_show is not None:
+                    try:
+                        plt.show = original_show
+                    except ImportError:
+                        pass
+
+                ws.send(json.dumps({
+                    "type": "execute_result",
+                    "nodeId": NODE_ID,
+                    "taskId": data.get("taskId"),
+                    "output": stdout_capture.getvalue(),
+                    "error": stderr_capture.getvalue() or error_msg,
+                    "images": captured_images
+                }))
+
+            elif data.get("type") == "import_sync":
+                imports_code = data.get("payload", {}).get("imports", "")
+                if imports_code:
+                    try:
+                        exec(imports_code, kernel_globals)
+                        agent_log(f"Synced imports:\n{imports_code}")
+                    except Exception as e:
+                        agent_log(f"Error syncing imports: {e}")
+        except BaseException as e:
+            agent_log(f"Error processing task: {e}")
+
 def start_agent():
     """Main background loop for the WebSocket agent."""
     global kernel_globals
@@ -129,86 +359,39 @@ def start_agent():
                 state.server_url = connect_host()
                 state.retry_count = 0
             
-            print(f"[Attempt {state.retry_count + 1}/10] Connecting to {state.server_url}...")
+            agent_log(f"[Attempt {state.retry_count + 1}/10] Connecting to {state.server_url}...")
             
             def on_message(ws, message):
                 try:
                     data = json.loads(message)
-                    print(f"Received: {data.get('type')}")
-                    
-                    if data.get("type") == "task":
-                        # Original logic: result = value * 2
-                        payload = data.get("payload", {})
-                        value = payload.get("value", 0)
-                        result = value * 2
-                        
-                        ws.send(json.dumps({
-                            "type": "result",
-                            "nodeId": NODE_ID,
-                            "taskId": data.get("taskId"),
-                            "result": result
-                        }))
-                        
-                    elif data.get("type") == "specs":
-                        specs = get_system_info()
-                        ws.send(json.dumps({
-                            "type": "specs_result",
-                            "nodeId": NODE_ID,
-                            "taskId": data.get("taskId"),
-                            "specs": specs
-                        }))
-
-                    elif data.get("type") == "execute":
-                        stdout_capture = io.StringIO()
-                        stderr_capture = io.StringIO()
-                        error_msg = None
-                        captured_images = []
-                        code = data.get("payload").get("code")
-
-                        # Patch plt.show() before execution
-                        original_show = _patch_plt_show(captured_images)
-
-                        try:
-                            with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(stderr_capture):
-                                compiled_code = compile(code, "<string>", "exec")
-                                exec(compiled_code, kernel_globals)
-                        except Exception as e:
-                            error_msg = traceback.format_exc()
-                        
-                        # Auto-capture any remaining open figures not captured by plt.show()
-                        remaining = _capture_matplotlib_figures()
-                        captured_images.extend(remaining)
-
-                        # Restore original plt.show()
-                        if original_show is not None:
-                            try:
-                                import matplotlib.pyplot as plt
-                                plt.show = original_show
-                            except ImportError:
-                                pass
-
-                        ws.send(json.dumps({
-                            "type": "execute_result",
-                            "nodeId": NODE_ID,
-                            "taskId": data.get("taskId"),
-                            "output": stdout_capture.getvalue(),
-                            "error": stderr_capture.getvalue() or error_msg,
-                            "images": captured_images
-                        }))
+                    if data.get('type') == 'interrupt':
+                        agent_log("Interrupt received!")
+                        import ctypes
+                        res = ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_long(TASK_THREAD_ID), ctypes.py_object(KeyboardInterrupt))
+                        if res == 0:
+                            agent_log("Invalid thread id for interrupt")
+                        elif res != 1:
+                            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_long(TASK_THREAD_ID), 0)
+                            agent_log("Interrupt failed")
+                        return
+                    agent_log(f"Queued: {data.get('type')}")
+                    task_queue.put(data)
                 except Exception as e:
-                    print(f"Error processing message: {e}")
+                    agent_log(f"Error queueing message: {e}")
 
             def on_error(ws, error):
-                print(f"WebSocket error: {error}")
+                agent_log(f"WebSocket error: {error}")
 
             def on_close(ws, close_status_code, close_msg):
                 state.is_connected = False
-                print("Disconnected from server.")
+                state.active_ws = None
+                agent_log("Disconnected from server.")
 
             def on_open(ws):
                 state.is_connected = True
+                state.active_ws = ws
                 state.retry_count = 0
-                print("Connected to server.")
+                agent_log("Connected to server.")
                 
                 # Register node
                 ws.send(json.dumps({
@@ -243,10 +426,10 @@ def start_agent():
             ws.run_forever()
             
         except Exception as e:
-            print(f"Agent error: {e}")
+            print(f"Agent error: {e}", flush=True)
             
         state.retry_count += 1
-        print("Reconnecting in 3 seconds...")
+        print("Reconnecting in 3 seconds...", flush=True)
         time.sleep(3)
 
 @app.route('/')
@@ -327,9 +510,15 @@ def get_specs():
     return jsonify(get_system_info())
 
 if __name__ == "__main__":
+    # Start the task processing queue loop in background thread
+    task_thread = threading.Thread(target=process_queue_tasks, daemon=True)
+    task_thread.start()
+
     # Start agent in background thread
     agent_thread = threading.Thread(target=start_agent, daemon=True)
     agent_thread.start()
+    
+
     
     # Run Flask server
     port = int(os.getenv("PORT", 5000))
