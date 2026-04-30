@@ -24,13 +24,12 @@ echo [STEP 3] Verifying Servy CLI...
 
 set SERVY_PATH="C:\Program Files\Servy\servy-cli.exe"
 
-if exist %SERVY_PATH% (
-    echo Servy CLI found at %SERVY_PATH%
-) else (
-    echo ERROR: Servy CLI not found!
-    pause
-    exit /b 1
-)
+    if exist %SERVY_PATH% (
+        echo Servy CLI found at %SERVY_PATH%
+    ) else (
+        echo ERROR: Servy CLI not found!
+        exit /b 1
+    )
 
 echo ===============================
 echo   Servy Installed Successfully

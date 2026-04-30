@@ -9,6 +9,8 @@ let cellCounter = 0;
 let isDarkTheme = true;
 let availableAgents = [];
 let commServerWs = null;
+let selectedCells = new Set();   // IDs of multi-selected cells
+let lastSelectedCellId = null;   // anchor for shift-range selection
 
 // 1. Initialization
 document.addEventListener('DOMContentLoaded', () => {
@@ -26,6 +28,11 @@ document.addEventListener('DOMContentLoaded', () => {
 function generateCellHtml(id) {
     return `
         <div class="cell-container" id="${id}" onclick="setActiveCell('${id}')">
+            <!-- Selection Gutter -->
+            <div class="cell-gutter" id="gutter-${id}" onclick="toggleCellSelection('${id}', event)" title="Click to select • Shift+Click for range">
+                <div class="cell-select-dot"></div>
+            </div>
+
             <!-- Floating Controls -->
             <div class="cell-controls">
                 <button onclick="moveCellUp('${id}', event)" title="Move Cell Up">↑</button>
@@ -108,7 +115,13 @@ function addCell(index = -1, type = 'code', content = '', restoreState = null) {
         theme: isDarkTheme ? 'material-ocean' : 'default',
         extraKeys: {
             "Shift-Enter": () => runCell(id, true, document.getElementById(`agent-select-${id}`).value),
-            "Ctrl-Enter": () => runCell(id, false, document.getElementById(`agent-select-${id}`).value)
+            "Ctrl-Enter": () => runCell(id, false, document.getElementById(`agent-select-${id}`).value),
+            "Escape": () => {
+                if (selectedCells.size > 0) {
+                    clearCellSelection();
+                    showToast('Selection cleared', 'info');
+                }
+            }
         }
     });
 
@@ -136,6 +149,22 @@ function addCell(index = -1, type = 'code', content = '', restoreState = null) {
 
     setActiveCell(id);
     updateAllAgentDropdowns();
+
+    // Restore saved agent after dropdown is populated
+    if (restoreState && restoreState.lastAgent) {
+        const sel = document.getElementById(`agent-select-${id}`);
+        if (sel) {
+            const agentAvailable = restoreState.lastAgent === 'current' ||
+                availableAgents.some(a => a.nodeId === restoreState.lastAgent);
+            if (agentAvailable) {
+                sel.value = restoreState.lastAgent;
+            } else {
+                // Agent no longer connected — fall back silently to local kernel
+                sel.value = 'current';
+                cellState.lastAgent = 'current';
+            }
+        }
+    }
     
     if (restoreState && restoreState.type === 'markdown') {
         renderMarkdown(id, restoreState.content);
@@ -164,6 +193,14 @@ function deleteCell(id, event) {
     const idx = getCellIndex(id);
     cells.splice(idx, 1);
     document.getElementById(id).remove();
+    
+    // Cleanup selection state
+    if (selectedCells.has(id)) {
+        selectedCells.delete(id);
+    }
+    if (lastSelectedCellId === id) {
+        lastSelectedCellId = null;
+    }
     
     if (activeCellId === id) {
         const nextId = cells[Math.min(idx, cells.length - 1)].id;
@@ -432,6 +469,10 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
         }
         
         cell.lastResult = data;
+        // Persist which agent ran this cell
+        cell.lastAgent = nodeId;
+        const agentSel = document.getElementById(`agent-select-${id}`);
+        if (agentSel) agentSel.value = nodeId;
     } catch (err) {
         console.error(err);
         inPrompt.innerText = `In [ ]:`;
@@ -608,26 +649,85 @@ function interruptActiveCell() {
 }
 
 function shiftAgentSelect(direction) {
-    if (!activeCellId) return;
-    const select = document.getElementById(`agent-select-${activeCellId}`);
-    if (!select || select.options.length <= 1) {
+    // Operate on selectedCells if any are selected, otherwise fall back to activeCellId
+    const targets = selectedCells.size > 0 ? [...selectedCells] : (activeCellId ? [activeCellId] : []);
+    if (targets.length === 0) return;
+
+    // Use the first target's dropdown as the cycling reference
+    const refSelect = document.getElementById(`agent-select-${targets[0]}`);
+    if (!refSelect || refSelect.options.length <= 1) {
         showToast('No remote agents available to switch to', 'warning');
         return;
     }
-    
-    let idx = select.selectedIndex;
+
+    let idx = refSelect.selectedIndex;
     if (direction === 'next') {
-        idx = (idx + 1) % select.options.length;
+        idx = (idx + 1) % refSelect.options.length;
     } else {
-        idx = (idx - 1 + select.options.length) % select.options.length;
+        idx = (idx - 1 + refSelect.options.length) % refSelect.options.length;
     }
-    select.selectedIndex = idx;
-    select.value = select.options[idx].value;
-    select.dispatchEvent(new Event('change'));
-    
-    const label = select.options[idx].text;
-    const isLocal = select.options[idx].value === 'current';
-    showToast(`⚡ Now running on: ${label}`, isLocal ? 'info' : 'success');
+
+    // Apply the same agent index to ALL targeted cells
+    targets.forEach(cellId => {
+        const sel = document.getElementById(`agent-select-${cellId}`);
+        if (sel && sel.options[idx]) {
+            sel.selectedIndex = idx;
+            sel.value = sel.options[idx].value;
+            // Keep cell state in sync
+            const cellState = cells.find(c => c.id === cellId);
+            if (cellState) cellState.lastAgent = sel.value;
+        }
+    });
+
+    const label = refSelect.options[idx].text;
+    const isLocal = refSelect.options[idx].value === 'current';
+    const prefix = targets.length > 1 ? `${targets.length} cells` : '1 cell';
+    showToast(`⚡ ${prefix} → ${label}`, isLocal ? 'info' : 'success');
+    saveBuffer();
+}
+
+function toggleCellSelection(id, event) {
+    event.stopPropagation();
+    const el = document.getElementById(id);
+    if (!el) return;
+
+    if (event.shiftKey && lastSelectedCellId && lastSelectedCellId !== id) {
+        // Range select between anchor and current
+        const from = getCellIndex(lastSelectedCellId);
+        const to = getCellIndex(id);
+        
+        if (from !== -1 && to !== -1) {
+            const [lo, hi] = from < to ? [from, to] : [to, from];
+            for (let i = lo; i <= hi; i++) {
+                selectedCells.add(cells[i].id);
+                document.getElementById(cells[i].id).classList.add('selected-cell');
+            }
+        } else {
+            // Anchor missing? Just select the current one
+            selectedCells.add(id);
+            el.classList.add('selected-cell');
+            lastSelectedCellId = id;
+        }
+    } else {
+        if (selectedCells.has(id)) {
+            selectedCells.delete(id);
+            el.classList.remove('selected-cell');
+            if (lastSelectedCellId === id) lastSelectedCellId = null;
+        } else {
+            selectedCells.add(id);
+            el.classList.add('selected-cell');
+            lastSelectedCellId = id;
+        }
+    }
+}
+
+function clearCellSelection() {
+    selectedCells.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.classList.remove('selected-cell');
+    });
+    selectedCells.clear();
+    lastSelectedCellId = null;
 }
 
 function logAction(msg) {
@@ -655,17 +755,22 @@ function setupKeyboardShortcuts() {
             e.preventDefault();
             downloadIpynb();
         }
-        // Ctrl+. — Switch to next agent
+        // Ctrl+. — Switch to next agent (active cell or selected cells)
         if ((e.ctrlKey || e.metaKey) && e.key === '.') {
             e.preventDefault();
             e.stopPropagation();
             shiftAgentSelect('next');
         }
-        // Ctrl+, — Switch to previous agent
+        // Ctrl+, — Switch to previous agent (active cell or selected cells)
         if ((e.ctrlKey || e.metaKey) && e.key === ',') {
             e.preventDefault();
             e.stopPropagation();
             shiftAgentSelect('prev');
+        }
+        // Escape — Clear multi-cell selection
+        if (e.key === 'Escape' && selectedCells.size > 0) {
+            clearCellSelection();
+            showToast('Selection cleared', 'info');
         }
     });
 }
@@ -859,11 +964,17 @@ function updateAllAgentDropdowns() {
             opt.textContent = `Agent: ${agent.nodeId.substring(0,8)}`;
             select.appendChild(opt);
         });
-        if (Array.from(select.options).some(o => o.value === currentVal)) {
-            select.value = currentVal;
-        } else {
-            select.value = 'current';
-        }
+
+        // Determine the best value to restore:
+        // Priority: current dropdown val → cell's saved lastAgent → 'current'
+        const cellId = select.id.replace('agent-select-', '');
+        const cellState = cells.find(c => c.id === cellId);
+        const savedAgent = cellState?.lastAgent;
+
+        const preferred = [currentVal, savedAgent].find(
+            v => v && Array.from(select.options).some(o => o.value === v)
+        );
+        select.value = preferred || 'current';
     });
 }
 
@@ -964,7 +1075,7 @@ async function downloadIpynb(isSaveAs = false) {
         const cellData = {
             cell_type: c.type === 'code' ? 'code' : 'markdown',
             metadata: {
-                computefabric_agent: c.lastAgent || "local"
+                computefabric_agent: c.lastAgent || "current"
             },
             source: c.editor.getValue().split('\n').map((l, i, a) => l + (i < a.length - 1 ? '\n' : ''))
         };
@@ -1002,6 +1113,7 @@ async function downloadIpynb(isSaveAs = false) {
         }
         notebook.cells.push(cellData);
     });
+
 
     const jsonString = JSON.stringify(notebook, null, 2);
 
@@ -1052,11 +1164,13 @@ async function processNotebookFile(file) {
                 const notebook = JSON.parse(event.target.result);
                 if (!notebook.cells) throw new Error("Invalid notebook format");
 
-                // Clear existing cells
+                // Clear existing cells and selection
                 document.getElementById('notebook-container').innerHTML = '';
                 cells = [];
                 cellCounter = 0;
                 activeCellId = null;
+                selectedCells.clear();
+                lastSelectedCellId = null;
 
                 notebook.cells.forEach(c => {
                     const type = c.cell_type === 'markdown' ? 'markdown' : 'code';

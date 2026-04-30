@@ -4,7 +4,43 @@
     --accent-hover: #4f46e5;
     --prompt-in: #6366f1;
     --prompt-out: #f43f5e; /* rose-500 */
+
+    --scrollbar-track: #0f172a;   /* slate-900 — matches page bg */
+    --scrollbar-thumb: #334155;   /* slate-700 */
+    --scrollbar-thumb-hover: #6366f1; /* indigo-500 accent */
 }
+
+/* ── Global Custom Scrollbar ─────────────────────── */
+* {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+*::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+    border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb {
+    background-color: var(--scrollbar-thumb);
+    border-radius: 999px;
+    border: 1px solid var(--scrollbar-track);
+    transition: background-color 0.2s;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+    background-color: var(--scrollbar-thumb-hover);
+}
+
+*::-webkit-scrollbar-corner {
+    background: var(--scrollbar-track);
+}
+
 
 /* Navbar & Menus */
 .menu-dropdown > button {
@@ -88,7 +124,7 @@
 .cell-container {
     display: flex;
     flex-direction: column;
-    padding: 12px 10px 14px 0;
+    padding: 12px 10px 14px 20px; /* Increased left padding for gutter */
     box-sizing: border-box;
     border: 1px solid transparent;
     border-radius: 12px;
@@ -309,3 +345,58 @@
     opacity: 1;
     transform: translateX(0);
 }
+
+/* ── Cell Selection Gutter ─────────────────────────── */
+.cell-gutter {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    border-radius: 12px 0 0 12px;
+    z-index: 5;
+    transition: background-color 0.15s;
+}
+
+.cell-gutter:hover {
+    background-color: rgba(99, 102, 241, 0.12);
+}
+
+.cell-select-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background-color: transparent;
+    border: 1.5px solid transparent;
+    transition: all 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* Show the dot on hover of the gutter */
+.cell-gutter:hover .cell-select-dot {
+    border-color: #6366f1;
+    background-color: rgba(99, 102, 241, 0.2);
+}
+
+/* Selected cell state */
+.cell-container.selected-cell {
+    border-left: 3px solid #6366f1;
+    border-radius: 12px;
+    background-color: rgba(99, 102, 241, 0.04);
+}
+
+.cell-container.selected-cell .cell-gutter {
+    background-color: rgba(99, 102, 241, 0.15);
+}
+
+.cell-container.selected-cell .cell-select-dot {
+    width: 8px;
+    height: 8px;
+    background-color: #6366f1;
+    border-color: #6366f1;
+    box-shadow: 0 0 6px rgba(99, 102, 241, 0.6);
+}
+
