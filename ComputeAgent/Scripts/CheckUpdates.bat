@@ -40,5 +40,4 @@ echo Starting service...
 net start %SERVICE_NAME% >nul 2>&1
 
 echo Service restarted successfully!
-pause
 exit /b

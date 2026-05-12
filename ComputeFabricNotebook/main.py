@@ -1,5 +1,8 @@
 from imports import *
 import ast
+import types
+import atexit
+import signal
 
 import threading
 import websocket
@@ -17,6 +20,120 @@ log.setLevel(logging.ERROR)
 
 # In-memory state mimicking a Jupyter kernel
 kernel_globals = {}
+
+# ── Global variable cache (comm_server) ──────────────────────────────────────
+COMM_SERVER_URL = "http://localhost:5380"
+
+# Keys that should never be pushed to the shared cache
+_SKIP_PREFIXES = ('_', '__')
+_SKIP_TYPES = (types.ModuleType, types.FunctionType, types.BuiltinFunctionType,
+               types.MethodType, type)
+
+# Keys to always skip regardless of prefix
+_SKIP_KEYS = {'input', 'builtins', '__builtins__'}
+
+def _is_cacheable(key: str, val) -> bool:
+    """Return True if a kernel_globals entry should be shared with agents."""
+    if key.startswith('_'):
+        return False
+    if key in _SKIP_KEYS:
+        return False
+    if isinstance(val, _SKIP_TYPES):
+        return False
+    return True
+
+def _serialize(val):
+    """
+    Serialize a Python value into a JSON-safe envelope with type metadata.
+    The envelope format is: { "__cf_type__": "<type>", "__cf_data__": <data>, ... }
+    This lets the agent reconstruct the exact Python object on the other side.
+    """
+    # ── Primitives: already JSON-safe, send as-is ────────────────────────────
+    if isinstance(val, (int, float, str, bool, type(None))):
+        return val
+    if isinstance(val, list):
+        try:
+            json.dumps(val)
+            return val
+        except (TypeError, ValueError):
+            return {"__cf_type__": "list", "__cf_data__": [_serialize(x) for x in val]}
+
+    if isinstance(val, dict):
+        try:
+            json.dumps(val)
+            return val
+        except (TypeError, ValueError):
+            return {"__cf_type__": "dict", "__cf_data__": {str(k): _serialize(v) for k, v in val.items()}}
+
+    # ── pandas DataFrame ─────────────────────────────────────────────────────
+    try:
+        import pandas as pd
+        if isinstance(val, pd.DataFrame):
+            try:
+                return {
+                    "__cf_type__": "dataframe",
+                    "__cf_data__": val.to_json(orient="split"),
+                    "__cf_columns__": list(val.columns),
+                    "__cf_dtypes__": {c: str(val[c].dtype) for c in val.columns}
+                }
+            except Exception:
+                pass  # Fallback to repr if to_json fails (e.g., complex objects in cells)
+
+        # ── pandas Series ─────────────────────────────────────────────────────
+        if isinstance(val, pd.Series):
+            try:
+                return {
+                    "__cf_type__": "series",
+                    "__cf_data__": val.to_json(orient="split"),
+                    "__cf_name__": val.name,
+                    "__cf_dtype__": str(val.dtype)
+                }
+            except Exception:
+                pass
+    except ImportError:
+        pass
+
+
+    # ── numpy ndarray ────────────────────────────────────────────────────────
+    try:
+        import numpy as np
+        if isinstance(val, np.ndarray):
+            return {
+                "__cf_type__": "ndarray",
+                "__cf_data__": val.tolist(),
+                "__cf_dtype__": str(val.dtype),
+                "__cf_shape__": list(val.shape)
+            }
+        # numpy scalar (np.int64, np.float32, etc.)
+        if isinstance(val, (np.integer, np.floating)):
+            return val.item()
+    except ImportError:
+        pass
+
+    # ── Fallback: repr string ────────────────────────────────────────────────
+    return {"__cf_type__": "repr", "__cf_data__": repr(val)}
+
+
+def _sync_globals_to_cache():
+    """Push all serializable kernel_globals to comm_server's Redis-backed cache."""
+    try:
+        payload = {
+            key: _serialize(val)
+            for key, val in list(kernel_globals.items())
+            if _is_cacheable(key, val)
+        }
+        if not payload:
+            print("[Cache] No cacheable variables found in kernel_globals.", flush=True)
+            return
+        resp = requests.put(
+            f"{COMM_SERVER_URL}/vars/batch",
+            json={"vars": payload},
+            timeout=3
+        )
+        print(f"[Cache] Synced {len(payload)} variable(s) to comm_server: {list(payload.keys())} → {resp.status_code}", flush=True)
+    except Exception as e:
+        print(f"[Cache] ERROR syncing globals: {e}", flush=True)
+
 
 input_lock = threading.Lock()
 input_state = {
@@ -343,6 +460,9 @@ def execute_code(node_id="current"):
         except ImportError:
             pass
 
+    # Sync kernel globals to comm_server cache in background (non-blocking)
+    threading.Thread(target=_sync_globals_to_cache, daemon=True).start()
+
     return jsonify({
         "output": stdout_capture.getvalue(),
         "error": stderr_capture.getvalue() or error_msg,
@@ -379,6 +499,25 @@ def provide_input():
             input_state["event"].set()
             return jsonify({"status": "ok"})
         return jsonify({"status": "not_blocked"}), 400
+
+def _clear_globals_cache():
+    """Delete all cached globals from comm_server when the notebook shuts down."""
+    try:
+        requests.delete(f"{COMM_SERVER_URL}/vars/clear", timeout=3)
+        print("[ComputeFabric] Global variable cache cleared from comm_server.", flush=True)
+    except Exception:
+        pass  # Best-effort — don't crash on exit
+
+# Register cleanup for all exit paths
+atexit.register(_clear_globals_cache)
+
+def _signal_handler(sig, frame):
+    """Handle SIGINT (Ctrl+C) and SIGTERM (OS kill) gracefully."""
+    _clear_globals_cache()
+    raise SystemExit(0)
+
+signal.signal(signal.SIGINT,  _signal_handler)
+signal.signal(signal.SIGTERM, _signal_handler)
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=8000, debug=True)

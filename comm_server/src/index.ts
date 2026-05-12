@@ -5,10 +5,19 @@ import WebSocket from 'ws';
 import fs from 'fs';
 import dotenv from 'dotenv';
 import cors from 'cors';
+import { createClient } from 'redis';
 
 import ITask from './schema/Task';
 
 dotenv.config();
+
+// ── Redis client (Upstash) ────────────────────────────────────────────────────
+const redisClient = createClient({
+  url: process.env.REDIS_URL
+});
+redisClient.on('error', (err) => console.error('Redis Client Error:', err));
+
+const GLOBALS_KEY = 'cf:globals'; // Redis hash key for all shared variables
 
 const app = express();
 app.use(cors());
@@ -190,6 +199,163 @@ app.post("/interrupt", async (req: Request, res: Response) => {
 });
 
 
+// ── Global Variable Cache (Upstash Redis) ────────────────────────────────────
+
+/**
+ * PUT /vars/set
+ * Body: { key: string, value: any }
+ * Called by the Notebook to store a shared variable.
+ */
+app.put('/vars/set', async (req: Request, res: Response) => {
+  try {
+    const { key, value } = req.body;
+
+    if (!key) {
+      res.status(400).json({ status: 'error', message: 'key is required' });
+      return;
+    }
+
+    // Serialize non-string values so anything can be stored
+    const serialized = typeof value === 'string' ? value : JSON.stringify(value);
+    await redisClient.hSet(GLOBALS_KEY, key, serialized);
+
+    res.json({ status: 'success', key });
+  } catch (err) {
+    console.error('vars/set error:', err);
+    res.status(500).json({ status: 'error', message: 'Internal server error' });
+  }
+});
+
+/**
+ * PUT /vars/batch
+ * Body: { vars: Record<string, any> }
+ * Called by the Notebook after each cell execution to push the full
+ * kernel_globals snapshot in a single Redis HSET call.
+ */
+app.put('/vars/batch', async (req: Request, res: Response) => {
+  try {
+    const { vars } = req.body as { vars: Record<string, any> };
+
+    if (!vars || typeof vars !== 'object' || Object.keys(vars).length === 0) {
+      res.status(400).json({ status: 'error', message: 'vars object is required and must not be empty' });
+      return;
+    }
+
+    // Build flat field-value array for a single HSET call
+    const fields: Record<string, string> = {};
+    for (const [k, v] of Object.entries(vars)) {
+      fields[k] = typeof v === 'string' ? v : JSON.stringify(v);
+    }
+
+    await redisClient.hSet(GLOBALS_KEY, fields);
+
+    // Broadcast updated vars to all connected agents via WebSocket
+    const syncMsg = JSON.stringify({
+      type: 'var_sync',
+      taskId: 'var-sync-' + Date.now(),
+      payload: { vars }  // send the original (already deserialized) values
+    });
+    let broadcastCount = 0;
+    for (const nodeId in nodes) {
+      if (nodes[nodeId].ws?.readyState === WebSocket.OPEN) {
+        nodes[nodeId].ws.send(syncMsg);
+        broadcastCount++;
+      }
+    }
+    console.log(`var_sync broadcast to ${broadcastCount} agent(s): ${Object.keys(vars).join(', ')}`);
+
+    res.json({ status: 'success', count: Object.keys(vars).length, broadcast: broadcastCount });
+  } catch (err) {
+    console.error('vars/batch error:', err);
+    res.status(500).json({ status: 'error', message: 'Internal server error' });
+  }
+});
+
+
+
+/**
+ * GET /vars/get/:key
+ * Called by Agents to fetch a shared variable by name.
+ */
+app.get('/vars/get/:key', async (req: Request<{ key: string }>, res: Response) => {
+  try {
+    const { key } = req.params;
+    const raw = await redisClient.hGet(GLOBALS_KEY, key);
+
+    if (raw === null || raw === undefined) {
+      res.status(404).json({ status: 'not_found', key });
+      return;
+    }
+
+    // Try to parse JSON; return raw string if not valid JSON
+    let value: any;
+    try { value = JSON.parse(raw); } catch { value = raw; }
+
+    res.json({ status: 'found', key, value });
+  } catch (err) {
+    console.error('vars/get error:', err);
+    res.status(500).json({ status: 'error', message: 'Internal server error' });
+  }
+});
+
+/**
+ * GET /vars/list
+ * Returns all cached global variables (keys + deserialized values).
+ */
+app.get('/vars/list', async (_req: Request, res: Response) => {
+  try {
+    const raw = await redisClient.hGetAll(GLOBALS_KEY);
+
+    // Deserialize every value
+    const vars: Record<string, any> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      try { vars[k] = JSON.parse(v); } catch { vars[k] = v; }
+    }
+
+    res.json({ status: 'success', vars });
+  } catch (err) {
+    console.error('vars/list error:', err);
+    res.status(500).json({ status: 'error', message: 'Internal server error' });
+  }
+});
+
+/**
+ * DELETE /vars/delete/:key
+ * Removes a single variable from the global cache.
+ */
+app.delete('/vars/delete/:key', async (req: Request<{ key: string }>, res: Response) => {
+  try {
+    const { key } = req.params;
+    const deleted = await redisClient.hDel(GLOBALS_KEY, key);
+
+    if (deleted === 0) {
+      res.status(404).json({ status: 'not_found', key });
+      return;
+    }
+
+    res.json({ status: 'success', key });
+  } catch (err) {
+    console.error('vars/delete error:', err);
+    res.status(500).json({ status: 'error', message: 'Internal server error' });
+  }
+});
+
+/**
+ * DELETE /vars/clear
+ * Wipes the entire cf:globals hash from Redis.
+ * Called automatically by the Notebook on shutdown (atexit / SIGTERM / SIGINT).
+ */
+app.delete('/vars/clear', async (_req: Request, res: Response) => {
+  try {
+    await redisClient.del(GLOBALS_KEY);
+    console.log('Global variable cache cleared (notebook shutdown).');
+    res.json({ status: 'success', message: 'All global variables cleared' });
+  } catch (err) {
+    console.error('vars/clear error:', err);
+    res.status(500).json({ status: 'error', message: 'Internal server error' });
+  }
+});
+
 
 wss.on("connection", (ws) => {
   console.log("Agent connected");
@@ -220,6 +386,23 @@ wss.on("connection", (ws) => {
             }
           });
         }
+
+        // Send current cached variables to the newly connected agent
+        redisClient.hGetAll(GLOBALS_KEY).then((raw) => {
+          if (Object.keys(raw).length === 0) return;
+          const vars: Record<string, any> = {};
+          for (const [k, v] of Object.entries(raw)) {
+            try { vars[k] = JSON.parse(v); } catch { vars[k] = v; }
+          }
+          if (nodes[data.nodeId]?.ws?.readyState === WebSocket.OPEN) {
+            nodes[data.nodeId].ws.send(JSON.stringify({
+              type: 'var_sync',
+              taskId: 'var-sync-initial-' + Date.now(),
+              payload: { vars }
+            }));
+            console.log(`Sent ${Object.keys(vars).length} cached var(s) to new agent ${data.nodeId}`);
+          }
+        }).catch(() => {});
       }
 
       if (data.type === "register_browser") {
@@ -320,6 +503,13 @@ wss.on("connection", (ws) => {
 //     });
 //   }, 5000);
 
-server.listen(PORT, () => {
-  console.log(`Server running on ${PORT}`);
-});
+async function startServer() {
+  await redisClient.connect();
+  console.log('Connected to Upstash Redis');
+
+  server.listen(PORT, () => {
+    console.log(`Server running on ${PORT}`);
+  });
+}
+
+startServer();

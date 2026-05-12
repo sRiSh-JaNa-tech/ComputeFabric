@@ -24,6 +24,61 @@ def _disabled_input(prompt=""):
 
 kernel_globals['input'] = _disabled_input
 
+def _deserialize(val):
+    """
+    Reconstruct a Python object from a typed envelope sent by the notebook.
+    Envelope format: { "__cf_type__": "<type>", "__cf_data__": <data>, ... }
+    Plain primitives / lists / dicts are returned as-is.
+    """
+    if not isinstance(val, dict) or "__cf_type__" not in val:
+        return val  # plain JSON value, no reconstruction needed
+
+    cf_type = val["__cf_type__"]
+    cf_data = val.get("__cf_data__")
+
+    # ── pandas DataFrame ─────────────────────────────────────────────────────
+    if cf_type == "dataframe":
+        try:
+            import pandas as pd
+            return pd.read_json(cf_data, orient="split")
+        except Exception as e:
+            agent_log(f"[deserialize] DataFrame failed: {e}")
+            return cf_data
+
+    # ── pandas Series ─────────────────────────────────────────────────────────
+    if cf_type == "series":
+        try:
+            import pandas as pd
+            s = pd.read_json(cf_data, orient="split", typ="series")
+            s.name = val.get("__cf_name__")
+            return s
+        except Exception as e:
+            agent_log(f"[deserialize] Series failed: {e}")
+            return cf_data
+
+    # ── numpy ndarray ────────────────────────────────────────────────────────
+    if cf_type == "ndarray":
+        try:
+            import numpy as np
+            return np.array(cf_data, dtype=val.get("__cf_dtype__"))
+        except Exception as e:
+            agent_log(f"[deserialize] ndarray failed: {e}")
+            return cf_data
+
+    # ── Recursive structures ──────────────────────────────────────────────────
+    if cf_type == "list":
+        return [_deserialize(item) for item in cf_data]
+
+    if cf_type == "dict":
+        return {k: _deserialize(v) for k, v in cf_data.items()}
+
+    # ── repr fallback: return the string as-is ───────────────────────────────
+    if cf_type == "repr":
+        return cf_data
+
+    return val  # unknown type, pass through
+
+
 class StreamingCapture:
     def __init__(self, ws, node_id, task_id, target_fds=[1, 2]):
         self.ws = ws
@@ -347,6 +402,19 @@ def process_queue_tasks():
                         agent_log(f"Synced imports:\n{imports_code}")
                     except Exception as e:
                         agent_log(f"Error syncing imports: {e}")
+
+            elif data.get("type") == "var_sync":
+                vars_data = data.get("payload", {}).get("vars", {})
+                if vars_data:
+                    updated = []
+                    for k, v in vars_data.items():
+                        try:
+                            kernel_globals[k] = _deserialize(v)
+                            updated.append(k)
+                        except Exception as e:
+                            agent_log(f"var_sync: failed to set '{k}': {e}")
+                    agent_log(f"var_sync: updated {len(updated)} variable(s) from notebook: {updated}")
+
         except BaseException as e:
             agent_log(f"Error processing task: {e}")
 
