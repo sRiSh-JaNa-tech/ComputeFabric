@@ -6,53 +6,198 @@ let cells = [];
 let activeCellId = null;
 let clipboardCell = null;
 let cellCounter = 0;
+let execCounter = 0;
 let isDarkTheme = true;
 let availableAgents = [];
 let commServerWs = null;
-let selectedCells = new Set();   // IDs of multi-selected cells
-let lastSelectedCellId = null;   // anchor for shift-range selection
+let selectedCells = new Set();
+let lastSelectedCellId = null;
+let currentFileHandle = null;
+let currentFilename = 'Untitled.ipynb';
+let lineNumbersEnabled = false;
+
+const PLAY_ICON_SVG = `<svg class="icon-xs" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4l14 8-14 8V4z"/></svg>`;
+const SPINNER_ICON_SVG = `<svg class="icon-xs spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 2a10 10 0 0 1 10 10"/></svg>`;
 
 // 1. Initialization
 document.addEventListener('DOMContentLoaded', () => {
+    initTheme();
+    setupMenus();
+    setupFilenameInput();
     logAction('Notebook environment initialized');
+
     if (!loadBuffer()) {
-        addCell(); // Start with one cell
+        addCell();
     }
+    updateStatusUI();
     setupKeyboardShortcuts();
     pollAgents();
     connectCommServer();
     setInterval(pollAgents, 10000);
 });
 
+// ── Theme & Menus ──────────────────────────────────────────────────────────
+
+function initTheme() {
+    const saved = localStorage.getItem('computefabric_theme');
+    isDarkTheme = saved !== 'light';
+    applyTheme();
+}
+
+function applyTheme() {
+    const scrollArea = document.getElementById('main-scroll-area');
+    const prevScroll = scrollArea ? scrollArea.scrollTop : 0;
+
+    document.documentElement.setAttribute('data-theme', isDarkTheme ? 'dark' : 'light');
+    const sun = document.getElementById('theme-icon-sun');
+    const moon = document.getElementById('theme-icon-moon');
+    if (sun && moon) {
+        sun.classList.toggle('hidden', !isDarkTheme);
+        moon.classList.toggle('hidden', isDarkTheme);
+    }
+    for (const cell of cells) {
+        if (cell.editor) {
+            cell.editor.setOption('theme', 'cf-theme');
+            cell.editor.refresh();
+        }
+    }
+    if (scrollArea) {
+        requestAnimationFrame(() => { scrollArea.scrollTop = prevScroll; });
+    }
+}
+
+function toggleTheme() {
+    isDarkTheme = !isDarkTheme;
+    localStorage.setItem('computefabric_theme', isDarkTheme ? 'dark' : 'light');
+    applyTheme();
+    logAction(`Theme switched to ${isDarkTheme ? 'Dark' : 'Light'}`);
+}
+
+function setupMenus() {
+    const dropdowns = Array.from(document.querySelectorAll('.menu-dropdown'));
+
+    const closeAllMenus = () => {
+        dropdowns.forEach(d => d.classList.remove('open'));
+    };
+
+    dropdowns.forEach(dropdown => {
+        const trigger = dropdown.querySelector('.menu-trigger');
+        if (!trigger) return;
+
+        trigger.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const isOpen = dropdown.classList.contains('open');
+            closeAllMenus();
+            if (!isOpen) dropdown.classList.add('open');
+        });
+
+        dropdown.addEventListener('mouseenter', () => {
+            const anyOpen = dropdowns.some(d => d.classList.contains('open'));
+            if (anyOpen && !dropdown.classList.contains('open')) {
+                closeAllMenus();
+                dropdown.classList.add('open');
+            }
+        });
+
+        dropdown.querySelectorAll('.menu-item').forEach(item => {
+            item.addEventListener('click', () => closeAllMenus());
+        });
+    });
+
+    document.addEventListener('click', closeAllMenus);
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') closeAllMenus();
+    });
+}
+
+function sizeFilenameInput(input) {
+    if (!input) return;
+    const len = (input.value || 'Untitled.ipynb').length;
+    input.style.width = `${Math.min(34, Math.max(9, len + 1.5))}ch`;
+}
+
+function setupFilenameInput() {
+    const input = document.getElementById('notebook-filename');
+    if (!input) return;
+
+    sizeFilenameInput(input);
+    input.addEventListener('input', () => sizeFilenameInput(input));
+
+    const commit = () => {
+        let name = input.value.trim() || 'Untitled.ipynb';
+        if (!name.toLowerCase().endsWith('.ipynb')) {
+            name += '.ipynb';
+        }
+        currentFilename = name;
+        input.value = name;
+        sizeFilenameInput(input);
+        document.title = `${name} — ComputeFabric`;
+        saveBuffer();
+    };
+
+    input.addEventListener('blur', commit);
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            input.blur();
+        }
+    });
+}
+
 // 2. Cell DOM Operations
-function generateCellHtml(id) {
+
+function cellTypeShortLabel(type) {
+    if (type === 'markdown') return 'MD';
+    if (type === 'raw') return 'RAW';
+    return 'PY';
+}
+
+function generateCellHtml(id, type = 'code') {
+    const isCode = type === 'code';
     return `
-        <div class="cell-container" id="${id}" onclick="setActiveCell('${id}')">
-            <!-- Selection Gutter -->
-            <div class="cell-gutter" id="gutter-${id}" onclick="toggleCellSelection('${id}', event)" title="Click to select • Shift+Click for range">
-                <div class="cell-select-dot"></div>
-            </div>
+        <div class="cell-container ${type === 'markdown' ? 'cell-markdown' : ''}" id="${id}" onclick="setActiveCell('${id}')">
+            <div class="cell-header">
+                <div class="cell-header-left">
+                    <div class="cell-gutter" id="gutter-${id}" onclick="toggleCellSelection('${id}', event)" title="Click to select • Shift+Click for range">
+                        <div class="cell-select-dot"></div>
+                    </div>
 
-            <!-- Floating Controls -->
-            <div class="cell-controls">
-                <button onclick="moveCellUp('${id}', event)" title="Move Cell Up">↑</button>
-                <button onclick="moveCellDown('${id}', event)" title="Move Cell Down">↓</button>
-                <button onclick="deleteCell('${id}', event)" title="Delete Cell" class="delete-btn">✕</button>
-            </div>
-            
-            <!-- Agent Selection -->
-            <div class="cell-agent-selection">
-                <select id="agent-select-${id}" class="agent-dropdown" onclick="event.stopPropagation()">
-                    <option value="current">Local Kernel</option>
-                </select>
-            </div>
+                    <button type="button" class="cell-play-button" id="play-btn-${id}" onclick="runCell('${id}', true, document.getElementById('agent-select-${id}').value); event.stopPropagation();" title="Run cell (Shift+Enter)">
+                        ${PLAY_ICON_SVG}
+                    </button>
 
-            <!-- Code/Markdown input -->
-            <div class="cell-input-row">
-                <div class="cell-play-button" onclick="runCell('${id}', true, document.getElementById('agent-select-${id}').value); event.stopPropagation();" title="Run Cell">
-                    <svg viewBox="0 0 24 24" fill="currentColor" class="w-5 h-5"><path d="M8 5v14l11-7z"/></svg>
+                    <span class="prompt in ${isCode ? '' : 'hidden'}" id="prompt-in-${id}">In [ ]</span>
+
+                    <div class="cell-agent-selection ${isCode ? '' : 'hidden'}" id="agent-wrap-${id}">
+                        <select id="agent-select-${id}" class="agent-dropdown" onclick="event.stopPropagation()" onchange="onCellAgentChanged('${id}', this)" title="Execution target (Ctrl+. / Ctrl+,)">
+                            <option value="current">Local Kernel</option>
+                            <option value="auto">Auto (Cluster)</option>
+                        </select>
+                    </div>
+
+                    <span class="cell-exec-meta" id="exec-meta-${id}"></span>
                 </div>
-                <div class="prompt in" id="prompt-in-${id}">In [ ]:</div>
+
+                <div class="cell-header-right">
+                    <span class="cell-type-tag" id="type-tag-${id}">${cellTypeShortLabel(type)}</span>
+                    <div class="cell-controls">
+                        <button type="button" class="cell-ctrl-btn" onclick="moveCellUp('${id}', event)" title="Move cell up">
+                            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>
+                        </button>
+                        <button type="button" class="cell-ctrl-btn" onclick="moveCellDown('${id}', event)" title="Move cell down">
+                            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                        </button>
+                        <button type="button" class="cell-ctrl-btn" onclick="insertCellAfter('${id}', event)" title="Insert code cell below">
+                            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                        </button>
+                        <button type="button" class="cell-ctrl-btn delete-btn" onclick="deleteCell('${id}', event)" title="Delete cell">
+                            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="cell-input-row">
                 <div class="cell-content">
                     <div id="md-render-${id}" class="markdown-body hidden" ondblclick="editMarkdown('${id}')"></div>
                     <div id="editor-wrapper-${id}">
@@ -61,38 +206,64 @@ function generateCellHtml(id) {
                 </div>
             </div>
 
-            <!-- Output block -->
             <div class="cell-output-row hidden" id="output-row-${id}">
-                <div class="prompt out" id="prompt-out-${id}">Out[ ]:</div>
-                <div class="cell-content">
-                    <div id="output-${id}" class="output-area"></div>
+                <div class="output-bar">
+                    <span class="prompt out" id="prompt-out-${id}">Out [ ]</span>
+                    <button type="button" class="output-copy-btn" onclick="copyCellOutput('${id}', event)" title="Copy output text">Copy</button>
                 </div>
+                <div id="output-${id}" class="output-area"></div>
             </div>
         </div>
     `;
+}
+
+function getInheritedAgent(insertIndex) {
+    if (cells.length === 0) return 'current';
+    const startIdx = (insertIndex === -1 || insertIndex > cells.length)
+        ? cells.length - 1
+        : insertIndex - 1;
+    if (startIdx < 0) return 'current';
+
+    // Prefer the nearest code cell above; fall back to the immediate cell above
+    let refCell = null;
+    for (let i = startIdx; i >= 0; i--) {
+        if (cells[i].type === 'code') {
+            refCell = cells[i];
+            break;
+        }
+    }
+    if (!refCell) refCell = cells[startIdx];
+
+    const refSelect = document.getElementById(`agent-select-${refCell.id}`);
+    return (refSelect && refSelect.value) || refCell.lastAgent || 'current';
 }
 
 function addCell(index = -1, type = 'code', content = '', restoreState = null) {
     let id;
     if (restoreState) {
         id = restoreState.id;
-        const num = parseInt(id.replace('cell-', ''));
-        if (num > cellCounter) cellCounter = num;
+        const num = parseInt(id.replace('cell-', ''), 10);
+        if (!isNaN(num) && num > cellCounter) cellCounter = num;
     } else {
         cellCounter++;
         id = `cell-${cellCounter}`;
     }
-    
+
+    const initialAgent = restoreState
+        ? (restoreState.lastAgent || 'current')
+        : getInheritedAgent(index);
+
     const cellState = {
         id,
         type,
         editor: null,
         executionCount: restoreState ? restoreState.executionCount : null,
-        lastAgent: restoreState ? restoreState.lastAgent : null,
-        lastResult: restoreState ? restoreState.lastResult : null
+        lastAgent: initialAgent,
+        lastResult: restoreState ? restoreState.lastResult : null,
+        lastDurationMs: restoreState ? restoreState.lastDurationMs : null
     };
 
-    const html = generateCellHtml(id);
+    const html = generateCellHtml(id, type);
     const container = document.getElementById('notebook-container');
 
     if (index === -1 || index >= cells.length) {
@@ -104,19 +275,26 @@ function addCell(index = -1, type = 'code', content = '', restoreState = null) {
         cells.splice(index, 0, cellState);
     }
 
-    // Init CodeMirror
     const textarea = document.getElementById(`textarea-${id}`);
     const editor = CodeMirror.fromTextArea(textarea, {
-        mode: type === 'code' ? {name: "python", version: 3} : "markdown",
-        lineNumbers: false,
+        mode: type === 'code' ? { name: 'python', version: 3 } : 'markdown',
+        lineNumbers: lineNumbersEnabled,
         indentUnit: 4,
         matchBrackets: true,
+        autoCloseBrackets: true,
         viewportMargin: Infinity,
-        theme: isDarkTheme ? 'material-ocean' : 'default',
+        theme: 'cf-theme',
         extraKeys: {
-            "Shift-Enter": () => runCell(id, true, document.getElementById(`agent-select-${id}`).value),
-            "Ctrl-Enter": () => runCell(id, false, document.getElementById(`agent-select-${id}`).value),
-            "Escape": () => {
+            'Shift-Enter': () => runCell(id, true, document.getElementById(`agent-select-${id}`).value),
+            'Ctrl-Enter': () => runCell(id, false, document.getElementById(`agent-select-${id}`).value),
+            'Tab': (cm) => {
+                if (cm.somethingSelected()) {
+                    cm.indentSelection('add');
+                } else {
+                    cm.replaceSelection('    ', 'end');
+                }
+            },
+            'Escape': () => {
                 if (selectedCells.size > 0) {
                     clearCellSelection();
                     showToast('Selection cleared', 'info');
@@ -130,109 +308,169 @@ function addCell(index = -1, type = 'code', content = '', restoreState = null) {
     }
 
     cellState.editor = editor;
-    
-    if (type === 'markdown') {
-        document.getElementById(`prompt-in-${id}`).style.visibility = 'hidden';
-    }
 
     if (restoreState) {
         if (restoreState.executionCount) {
-            document.getElementById(`prompt-in-${id}`).innerText = `In [${restoreState.executionCount}]:`;
+            document.getElementById(`prompt-in-${id}`).textContent = `In [${restoreState.executionCount}]`;
+            if (restoreState.executionCount > execCounter) {
+                execCounter = restoreState.executionCount;
+            }
         }
         if (restoreState.lastResult) {
             renderOutputs(id, restoreState.lastResult, restoreState.executionCount);
         }
+        if (restoreState.lastDurationMs != null) {
+            updateCellExecMeta(id, restoreState.lastResult, restoreState.lastAgent, restoreState.lastDurationMs);
+        }
     }
 
-    // Bind change listener to buffer but prevent execution loop if this is a restore
-    editor.on('change', () => !restoreState && saveBuffer());
+    editor.on('change', () => {
+        if (!restoreState) {
+            markDirty();
+            saveBuffer();
+        }
+    });
+
+    editor.on('focus', () => {
+        if (activeCellId !== id) {
+            setActiveCell(id, false);
+        }
+    });
 
     setActiveCell(id);
     updateAllAgentDropdowns();
 
-    // Restore saved agent after dropdown is populated
-    if (restoreState && restoreState.lastAgent) {
+    if (initialAgent) {
         const sel = document.getElementById(`agent-select-${id}`);
         if (sel) {
-            const agentAvailable = restoreState.lastAgent === 'current' ||
-                availableAgents.some(a => a.nodeId === restoreState.lastAgent);
+            const agentAvailable = initialAgent === 'current' ||
+                initialAgent === 'auto' ||
+                availableAgents.some(a => a.nodeId === initialAgent);
             if (agentAvailable) {
-                sel.value = restoreState.lastAgent;
+                sel.value = initialAgent;
             } else {
-                // Agent no longer connected — fall back silently to local kernel
                 sel.value = 'current';
                 cellState.lastAgent = 'current';
             }
+            syncAgentSelectStyle(sel);
         }
     }
-    
+
     if (restoreState && restoreState.type === 'markdown') {
         renderMarkdown(id, restoreState.content);
     }
-    
+
     setTimeout(() => editor.refresh(), 10);
+    updateStatusUI();
     logAction(`Cell added (${type})`);
-    
+
     if (!restoreState) saveBuffer();
     return id;
 }
 
-function addCellBelow() {
+function addCellBelow(type = 'code') {
     const idx = getCellIndex(activeCellId);
-    addCell(idx === -1 ? -1 : idx + 1);
+    addCell(idx === -1 ? -1 : idx + 1, type);
+}
+
+function insertCellAfter(id, event) {
+    if (event) event.stopPropagation();
+    const idx = getCellIndex(id);
+    addCell(idx === -1 ? -1 : idx + 1, 'code');
+}
+
+function onCellAgentChanged(id, selectEl) {
+    const state = cells.find(c => c.id === id);
+    if (state) state.lastAgent = selectEl.value;
+    syncAgentSelectStyle(selectEl);
+    saveBuffer();
+}
+
+function syncAgentSelectStyle(selectEl) {
+    if (!selectEl) return;
+    selectEl.classList.toggle('remote-target', selectEl.value !== 'current');
 }
 
 function deleteCell(id, event) {
     if (event) event.stopPropagation();
-    
+
     if (cells.length <= 1) {
-        showToast("Cannot delete the only cell", "error");
+        showToast('Cannot delete the only cell', 'error');
         return;
     }
 
     const idx = getCellIndex(id);
+    if (idx === -1) return;
+
     cells.splice(idx, 1);
-    document.getElementById(id).remove();
-    
-    // Cleanup selection state
-    if (selectedCells.has(id)) {
-        selectedCells.delete(id);
-    }
-    if (lastSelectedCellId === id) {
-        lastSelectedCellId = null;
-    }
-    
+    const el = document.getElementById(id);
+    if (el) el.remove();
+
+    selectedCells.delete(id);
+    if (lastSelectedCellId === id) lastSelectedCellId = null;
+
     if (activeCellId === id) {
         const nextId = cells[Math.min(idx, cells.length - 1)].id;
         setActiveCell(nextId);
     }
-    logAction("Cell deleted");
-    showToast("Cell deleted", "info");
+
+    updateStatusUI();
+    logAction('Cell deleted');
     saveBuffer();
+}
+
+function actionDeleteCell() {
+    if (selectedCells.size > 0) {
+        const toDelete = [...selectedCells];
+        if (toDelete.length >= cells.length) {
+            toDelete.pop(); // keep at least one cell
+        }
+        toDelete.forEach(id => deleteCell(id));
+        clearCellSelection();
+        return;
+    }
+    if (activeCellId) {
+        deleteCell(activeCellId);
+    }
 }
 
 function getCellIndex(id) {
     return cells.findIndex(c => c.id === id);
 }
 
-function setActiveCell(id) {
+function syncCellTypeToolbar(type) {
+    const nativeSelect = document.getElementById('global-cell-type');
+    if (nativeSelect) nativeSelect.value = type;
+
+    document.querySelectorAll('.seg-btn[data-cell-type]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.cellType === type);
+    });
+}
+
+function setActiveCell(id, shouldFocus = true) {
     if (!id) return;
     if (activeCellId && document.getElementById(activeCellId)) {
         document.getElementById(activeCellId).classList.remove('active');
     }
     activeCellId = id;
     const el = document.getElementById(id);
-    if(el) {
+    if (el) {
         el.classList.add('active');
         const state = cells.find(c => c.id === id);
         if (state) {
-            state.editor.focus();
-            document.getElementById('global-cell-type').value = state.type;
+            if (shouldFocus && state.editor) {
+                const mdRender = document.getElementById(`md-render-${id}`);
+                if (!mdRender || mdRender.classList.contains('hidden')) {
+                    state.editor.focus();
+                }
+            }
+            syncCellTypeToolbar(state.type);
         }
     }
 }
 
 // 3. Reordering & Clipboard
+
 function moveCellUp(id, event) {
     if (event) event.stopPropagation();
     const idx = getCellIndex(id);
@@ -240,7 +478,7 @@ function moveCellUp(id, event) {
         const el = document.getElementById(id);
         el.parentNode.insertBefore(el, document.getElementById(cells[idx - 1].id));
         [cells[idx - 1], cells[idx]] = [cells[idx], cells[idx - 1]];
-        logAction("Moved cell up");
+        logAction('Moved cell up');
         saveBuffer();
     }
 }
@@ -252,7 +490,7 @@ function moveCellDown(id, event) {
         const el = document.getElementById(cells[idx + 1].id);
         el.parentNode.insertBefore(el, document.getElementById(id));
         [cells[idx], cells[idx + 1]] = [cells[idx + 1], cells[idx]];
-        logAction("Moved cell down");
+        logAction('Moved cell down');
         saveBuffer();
     }
 }
@@ -260,61 +498,152 @@ function moveCellDown(id, event) {
 function actionCutCell() {
     if (activeCellId) {
         const state = cells.find(c => c.id === activeCellId);
+        if (!state) return;
         clipboardCell = { type: state.type, content: state.editor.getValue() };
         deleteCell(activeCellId);
-        showToast("Cell cut to clipboard", "info");
+        showToast('Cell cut to clipboard', 'info');
     }
 }
 
 function actionCopyCell() {
     if (activeCellId) {
         const state = cells.find(c => c.id === activeCellId);
+        if (!state) return;
         clipboardCell = { type: state.type, content: state.editor.getValue() };
-        showToast("Cell copied", "info");
+        showToast('Cell copied', 'info');
     }
 }
 
 function actionPasteCell() {
     if (!clipboardCell) {
-        showToast("Clipboard is empty", "error");
+        showToast('Clipboard is empty', 'error');
         return;
     }
     const idx = getCellIndex(activeCellId);
     addCell(idx + 1, clipboardCell.type, clipboardCell.content);
-    showToast("Cell pasted", "success");
+    showToast('Cell pasted', 'success');
 }
 
-function connectCommServer() {
+function copyCellOutput(id, event) {
+    if (event) event.stopPropagation();
+    const outputArea = document.getElementById(`output-${id}`);
+    if (!outputArea) return;
+    const text = outputArea.innerText || '';
+    if (!text.trim()) return;
+    navigator.clipboard?.writeText(text).then(() => {
+        showToast('Output copied', 'info');
+    }).catch(() => {});
+}
+
+// ── CommServer WebSocket ───────────────────────────────────────────────────
+
+function setWsStatus(state) {
+    const dot = document.getElementById('ws-status-dot');
+    const text = document.getElementById('ws-status-text');
+    if (!dot || !text) return;
+
+    dot.classList.remove('connected', 'disconnected');
+    if (state === 'connected') {
+        dot.classList.add('connected');
+        text.textContent = 'CommServer: Live';
+    } else if (state === 'disconnected') {
+        dot.classList.add('disconnected');
+        text.textContent = 'CommServer: Offline';
+    } else {
+        text.textContent = 'CommServer: Connecting';
+    }
+}
+
+async function connectCommServer() {
+    let wsPort = 5380;
+    let token = '';
+    setWsStatus('connecting');
+
+    try {
+        const cfgRes = await fetch('/api/cluster_config');
+        if (cfgRes.ok) {
+            const cfg = await cfgRes.json();
+            wsPort = cfg.wsPort || 5380;
+            token = cfg.token || '';
+        }
+    } catch (e) {}
+
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    // Assuming CommServer is on same host but port 5380
-    const wsUrl = `${protocol}//${window.location.hostname}:5380`;
-    
-    commServerWs = new WebSocket(wsUrl);
-    
+    const wsUrl = `${protocol}//${window.location.hostname}:${wsPort}`;
+
+    try {
+        commServerWs = new WebSocket(wsUrl);
+    } catch (e) {
+        setWsStatus('disconnected');
+        setTimeout(connectCommServer, 3000);
+        return;
+    }
+
     commServerWs.onopen = () => {
-        commServerWs.send(JSON.stringify({ type: 'register_browser' }));
+        commServerWs.send(JSON.stringify({ type: 'register_browser', token }));
+        setWsStatus('connected');
         logAction('Connected to CommServer for live logs');
     };
-    
+
     commServerWs.onmessage = (event) => {
         try {
             const data = JSON.parse(event.data);
             if (data.type === 'execute_output') {
                 appendLiveOutput(data.taskId, data.data, data.stream);
+            } else if (data.type === 'task_progress') {
+                renderDistributedProgress(data);
             }
         } catch (e) {
-            console.error("Error parsing WS message:", e);
+            console.error('Error parsing WS message:', e);
         }
     };
-    
+
+    commServerWs.onerror = () => {
+        setWsStatus('disconnected');
+    };
+
     commServerWs.onclose = () => {
-        console.warn('CommServer WS closed. Retrying in 3s...');
+        setWsStatus('disconnected');
         setTimeout(connectCommServer, 3000);
     };
 }
 
+function renderDistributedProgress(data) {
+    const targetCellId = activeCellId || (cells[0] && cells[0].id);
+    if (!targetCellId) return;
+    const outputRow = document.getElementById(`output-row-${targetCellId}`);
+    const outputArea = document.getElementById(`output-${targetCellId}`);
+    if (!outputRow || !outputArea) return;
+
+    outputRow.classList.remove('hidden');
+    let bar = document.getElementById(`dist-progress-${targetCellId}`);
+    if (!bar) {
+        bar = document.createElement('div');
+        bar.id = `dist-progress-${targetCellId}`;
+        bar.className = 'dist-progress';
+        outputArea.prepend(bar);
+    }
+
+    const done = data.completed || 0;
+    const total = data.total || 1;
+    const pct = Math.min(100, Math.round((done / total) * 100));
+
+    bar.innerHTML = `
+        <div class="dist-progress-header">
+            <span>Distributing across ${data.workerCount || '?'} worker(s) &middot; ${escapeHtml(data.nodeName || data.nodeId || 'cluster')}</span>
+            <span class="tabular">${done}/${total} chunks (${pct}%)</span>
+        </div>
+        <div class="dist-progress-track">
+            <div class="dist-progress-fill" style="width: ${pct}%"></div>
+        </div>
+    `;
+}
+
+function stripAnsi(str) {
+    return String(str ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+}
+
 function appendLiveOutput(taskId, text, stream) {
-    // Find cell matching taskId
     const cell = cells.find(c => c.lastTaskId === taskId);
     if (!cell) return;
 
@@ -323,83 +652,135 @@ function appendLiveOutput(taskId, text, stream) {
     const outPrompt = document.getElementById(`prompt-out-${cell.id}`);
 
     outputRow.classList.remove('hidden');
-    if (!outPrompt.innerText || outPrompt.innerText === 'Out[ ]: ') {
-         outPrompt.innerText = `Out[*]:`;
+    if (!outPrompt.textContent || outPrompt.textContent.trim() === 'Out [ ]') {
+        outPrompt.textContent = 'Out [*]';
     }
 
-    let textBlock = outputArea.querySelector('.output-text');
+    const streamClass = stream === 'stderr' ? 'stderr' : 'stdout';
+    let textBlock = outputArea.querySelector(`.output-text.${streamClass}:last-child`);
     if (!textBlock) {
         textBlock = document.createElement('pre');
-        textBlock.className = 'output-text';
-        if (stream === 'stderr') textBlock.style.color = '#f87171'; // red-400
+        textBlock.className = `output-text ${streamClass}`;
         outputArea.appendChild(textBlock);
     }
-    
-    textBlock.textContent += text;
-    // Auto-scroll output
+
+    textBlock.textContent += stripAnsi(text);
     outputArea.scrollTop = outputArea.scrollHeight;
 }
 
 // 4. Execution Engine
+
+function setKernelBusy(busy) {
+    const dot = document.getElementById('kernel-status');
+    if (!dot) return;
+    dot.classList.toggle('busy', busy);
+    dot.title = busy ? 'Kernel Busy' : 'Kernel Idle';
+}
+
+function setCellRunningState(id, running) {
+    const el = document.getElementById(id);
+    const playBtn = document.getElementById(`play-btn-${id}`);
+    if (el) el.classList.toggle('running', running);
+    if (playBtn) playBtn.innerHTML = running ? SPINNER_ICON_SVG : PLAY_ICON_SVG;
+}
+
+function formatDuration(ms) {
+    if (ms == null) return '';
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    if (ms < 60000) return `${(ms / 1000).toFixed(2)}s`;
+    const mins = Math.floor(ms / 60000);
+    const secs = ((ms % 60000) / 1000).toFixed(1);
+    return `${mins}m ${secs}s`;
+}
+
+function updateCellExecMeta(id, data, nodeId, durationMs) {
+    const metaEl = document.getElementById(`exec-meta-${id}`);
+    if (!metaEl) return;
+    const parts = [];
+    const nodeLabel = data && (data.nodeName || data.executedOn);
+    if (nodeLabel && nodeId !== 'current') {
+        parts.push(nodeLabel);
+    }
+    if (durationMs != null) {
+        parts.push(formatDuration(durationMs));
+    }
+    metaEl.textContent = parts.join(' · ');
+}
+
 async function runCell(id, advanceFocus = true, nodeId = 'current') {
     const cell = cells.find(c => c.id === id);
     if (!cell) return;
-    
+
     const content = cell.editor.getValue();
-    
+
     if (cell.type === 'markdown') {
         renderMarkdown(id, content);
-        logAction("Rendered Markdown cell");
+        logAction('Rendered Markdown cell');
         saveBuffer();
         if (advanceFocus) advanceToNextCell(id);
         return;
     }
 
-    logAction("Running code cell...");
+    if (cell.type === 'raw') {
+        if (advanceFocus) advanceToNextCell(id);
+        return;
+    }
+
+    logAction('Running code cell...');
     const inPrompt = document.getElementById(`prompt-in-${id}`);
     const outPrompt = document.getElementById(`prompt-out-${id}`);
     const outputRow = document.getElementById(`output-row-${id}`);
     const outputArea = document.getElementById(`output-${id}`);
-    
-    inPrompt.innerText = 'In [*]:';
-    outPrompt.innerText = '';
+    const metaEl = document.getElementById(`exec-meta-${id}`);
+
+    inPrompt.textContent = 'In [*]';
+    outPrompt.textContent = '';
+    if (metaEl) metaEl.textContent = 'running…';
     outputArea.innerHTML = '';
     outputArea.className = 'output-area';
     outputRow.classList.add('hidden');
-    document.getElementById('kernel-status').style.backgroundColor = '#eab308'; // yellow
+    setCellRunningState(id, true);
+    setKernelBusy(true);
+
+    const taskId = (window.crypto && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : `task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    cell.lastTaskId = taskId;
+
+    const startedAt = performance.now();
 
     try {
-        const url = nodeId === 'current' ? '/api/execute' : `/api/execute/${nodeId}`;
-        let executePromise = fetch(url, {
+        const url = nodeId === 'current' ? '/api/execute' : `/api/execute/${encodeURIComponent(nodeId)}`;
+        const executePromise = fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code: content })
+            body: JSON.stringify({ code: content, taskId })
         });
 
         let pollingInterval = null;
         let isPolling = false;
-        
+
         const pollForInput = async () => {
             if (isPolling) return;
-            if (document.getElementById(`kernel-input-${id}`)) return; // already waiting for user input
+            if (document.getElementById(`kernel-input-${id}`)) return;
             isPolling = true;
             try {
                 const pollRes = await fetch('/api/poll_input');
                 const pollData = await pollRes.json();
                 if (pollData.is_blocked) {
                     const inputContainer = document.createElement('div');
-                    inputContainer.className = 'flex items-center gap-2 mt-2 w-full text-[13px] font-mono text-jupyter-text';
+                    inputContainer.className = 'kernel-input-row';
                     inputContainer.id = `kernel-input-${id}`;
                     inputContainer.innerHTML = `
-                        <span class="text-rose-400 font-medium whitespace-pre">${pollData.prompt || ''}</span>
-                        <input type="text" class="flex-1 bg-jupyter-panel border border-jupyter-border/50 rounded px-2 py-1 outline-none focus:border-jupyter-accent focus:ring-1 focus:ring-jupyter-accent" id="kernel-input-box-${id}" autocomplete="off" />
+                        <span class="kernel-input-label">${escapeHtml(pollData.prompt || 'input> ')}</span>
+                        <input type="text" class="kernel-input-box" id="kernel-input-box-${id}" autocomplete="off" />
                     `;
                     outputRow.classList.remove('hidden');
                     outputArea.appendChild(inputContainer);
-                    
+
                     const inputBox = document.getElementById(`kernel-input-box-${id}`);
                     inputBox.focus();
-                    
+
                     inputBox.addEventListener('keydown', async (e) => {
                         if (e.key === 'Enter') {
                             const val = inputBox.value;
@@ -417,71 +798,43 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
         };
 
         if (nodeId === 'current') {
-            pollingInterval = setInterval(pollForInput, 400); 
+            pollingInterval = setInterval(pollForInput, 400);
         }
 
         const response = await executePromise;
         if (pollingInterval) clearInterval(pollingInterval);
-        
-        const data = await response.json();
-        
-        cell.executionCount = cellCounter; // Simulated global exec count
-        inPrompt.innerText = `In [${cell.executionCount}]:`;
-        
-        outputArea.innerHTML = '';
-        outputArea.className = 'output-area'; 
-        
-        const hasOutput = data.output && data.output.trim().length > 0;
-        const hasImages = data.images && data.images.length > 0;
-        const hasError = !!data.error;
 
-        if (hasError) {
-            outputRow.classList.remove('hidden');
-            outPrompt.innerText = '';
-            outputArea.classList.add('output-error');
-            outputArea.textContent = data.error;
-        } else if (hasOutput || hasImages) {
-            outputRow.classList.remove('hidden');
-            outPrompt.innerText = `Out[${cell.executionCount}]:`;
-            
-            // Render text output first
-            if (hasOutput) {
-                const textBlock = document.createElement('pre');
-                textBlock.className = 'output-text';
-                textBlock.textContent = data.output;
-                outputArea.appendChild(textBlock);
-            }
-            
-            // Render images
-            if (hasImages) {
-                data.images.forEach((imgBase64) => {
-                    const imgWrapper = document.createElement('div');
-                    imgWrapper.className = 'output-image';
-                    const img = document.createElement('img');
-                    img.src = `data:image/png;base64,${imgBase64}`;
-                    img.alt = 'Plot output';
-                    imgWrapper.appendChild(img);
-                    outputArea.appendChild(imgWrapper);
-                });
-            }
-        } else {
-            outputRow.classList.add('hidden');
+        const data = await response.json();
+        if (!response.ok && !data.error) {
+            data.error = `HTTP ${response.status}: Execution failed`;
         }
-        
+
+        const elapsedMs = performance.now() - startedAt;
+        cell.executionCount = ++execCounter;
+        cell.lastDurationMs = elapsedMs;
+        inPrompt.textContent = `In [${cell.executionCount}]`;
+        updateCellExecMeta(id, data, nodeId, elapsedMs);
+
+        renderOutputs(id, data, cell.executionCount);
+
         cell.lastResult = data;
-        // Persist which agent ran this cell
         cell.lastAgent = nodeId;
         const agentSel = document.getElementById(`agent-select-${id}`);
-        if (agentSel) agentSel.value = nodeId;
+        if (agentSel) {
+            agentSel.value = nodeId;
+            syncAgentSelectStyle(agentSel);
+        }
     } catch (err) {
         console.error(err);
-        inPrompt.innerText = `In [ ]:`;
+        inPrompt.textContent = 'In [ ]';
+        if (metaEl) metaEl.textContent = 'error';
         outputRow.classList.remove('hidden');
         outputArea.classList.add('output-error');
-        outputArea.innerText = "Network Error: Could not connect to kernel.";
-        showToast("Execution failed", "error");
+        outputArea.textContent = 'Network Error: Could not connect to kernel.';
+        showToast('Execution failed', 'error');
     } finally {
-        document.getElementById('kernel-status').style.backgroundColor = '#22c55e'; // green
+        setCellRunningState(id, false);
+        setKernelBusy(false);
         saveBuffer();
     }
 
@@ -505,17 +858,17 @@ function runActiveCell() {
 }
 
 async function runAllCells() {
-    logAction("Running all cells sequentially...");
-    showToast("Running all cells...", "info");
+    logAction('Running all cells sequentially...');
+    showToast('Running all cells…', 'info');
     for (const cell of cells) {
         if (cell.type === 'code') {
             const nodeId = document.getElementById(`agent-select-${cell.id}`).value;
             await runCell(cell.id, false, nodeId);
-        } else {
+        } else if (cell.type === 'markdown') {
             renderMarkdown(cell.id, cell.editor.getValue());
         }
     }
-    showToast("Execution completed", "success");
+    showToast('All cells completed', 'success');
 }
 
 async function runAllAbove() {
@@ -534,39 +887,128 @@ async function runAllBelow() {
     }
 }
 
-// 5. Types & Rendering
+async function runSelectedParallel() {
+    const targetIds = selectedCells.size > 0
+        ? cells.filter(c => selectedCells.has(c.id)).map(c => c.id)
+        : (activeCellId ? [activeCellId] : []);
+
+    const codeCells = targetIds
+        .map(id => cells.find(c => c.id === id))
+        .filter(c => c && c.type === 'code');
+
+    if (codeCells.length === 0) {
+        showToast('Select one or more code cells to distribute', 'warning');
+        return;
+    }
+
+    logAction(`Distributing ${codeCells.length} cell(s) in parallel across cluster...`);
+    showToast(`Distributing ${codeCells.length} cell(s) in parallel…`, 'info');
+    setKernelBusy(true);
+    const startedAt = performance.now();
+
+    const payloadCells = codeCells.map(cell => {
+        const taskId = (window.crypto && crypto.randomUUID)
+            ? crypto.randomUUID()
+            : `par-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        cell.lastTaskId = taskId;
+
+        const sel = document.getElementById(`agent-select-${cell.id}`);
+        const selectedTarget = sel ? sel.value : 'auto';
+        const nodeId = selectedTarget === 'current' && availableAgents.length > 0 ? 'auto' : selectedTarget;
+
+        document.getElementById(`prompt-in-${cell.id}`).textContent = 'In [*]';
+        const metaEl = document.getElementById(`exec-meta-${cell.id}`);
+        if (metaEl) metaEl.textContent = 'dispatched…';
+        document.getElementById(`output-${cell.id}`).innerHTML = '';
+        document.getElementById(`output-row-${cell.id}`).classList.add('hidden');
+        setCellRunningState(cell.id, true);
+
+        return {
+            cellId: cell.id,
+            taskId,
+            nodeId,
+            code: cell.editor.getValue()
+        };
+    });
+
+    try {
+        const response = await fetch('/api/execute_parallel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cells: payloadCells })
+        });
+        const data = await response.json();
+        const results = data.results || [];
+        const elapsedMs = performance.now() - startedAt;
+
+        results.forEach(res => {
+            const cell = cells.find(c => c.id === res.cellId);
+            if (!cell) return;
+            cell.executionCount = ++execCounter;
+            cell.lastResult = res;
+            cell.lastDurationMs = elapsedMs;
+            document.getElementById(`prompt-in-${cell.id}`).textContent = `In [${cell.executionCount}]`;
+            updateCellExecMeta(cell.id, res, res.executedOn || 'auto', elapsedMs);
+            renderOutputs(cell.id, res, cell.executionCount);
+        });
+        showToast(`Parallel run finished (${results.length} cell${results.length === 1 ? '' : 's'})`, 'success');
+    } catch (err) {
+        console.error(err);
+        showToast('Parallel execution failed', 'error');
+    } finally {
+        codeCells.forEach(c => setCellRunningState(c.id, false));
+        setKernelBusy(false);
+        saveBuffer();
+    }
+}
+
+// 5. Cell Types & Markdown Rendering
+
 function changeActiveCellType(type) {
     if (!activeCellId) return;
     const cell = cells.find(c => c.id === activeCellId);
+    if (!cell) return;
+
     cell.type = type;
-    
+    const el = document.getElementById(activeCellId);
     const inPrompt = document.getElementById(`prompt-in-${activeCellId}`);
-    
+    const agentWrap = document.getElementById(`agent-wrap-${activeCellId}`);
+    const typeTag = document.getElementById(`type-tag-${activeCellId}`);
+
+    if (typeTag) typeTag.textContent = cellTypeShortLabel(type);
+    if (el) el.classList.toggle('cell-markdown', type === 'markdown');
+
     if (type === 'markdown' || type === 'raw') {
-        cell.editor.setOption("mode", "markdown");
-        inPrompt.style.visibility = 'hidden';
+        cell.editor.setOption('mode', 'markdown');
+        if (inPrompt) inPrompt.classList.add('hidden');
+        if (agentWrap) agentWrap.classList.add('hidden');
         document.getElementById(`output-row-${activeCellId}`).classList.add('hidden');
+        document.getElementById(`md-render-${activeCellId}`).classList.add('hidden');
+        document.getElementById(`editor-wrapper-${activeCellId}`).classList.remove('hidden');
     } else {
-        cell.editor.setOption("mode", {name: "python", version: 3});
-        inPrompt.style.visibility = 'visible';
+        cell.editor.setOption('mode', { name: 'python', version: 3 });
+        if (inPrompt) inPrompt.classList.remove('hidden');
+        if (agentWrap) agentWrap.classList.remove('hidden');
         document.getElementById(`md-render-${activeCellId}`).classList.add('hidden');
         document.getElementById(`editor-wrapper-${activeCellId}`).classList.remove('hidden');
     }
+
+    syncCellTypeToolbar(type);
+    cell.editor.refresh();
     logAction(`Cell type changed to ${type}`);
     saveBuffer();
 }
 
-
 function renderMarkdown(id, content) {
     const mdContainer = document.getElementById(`md-render-${id}`);
     const editorWrapper = document.getElementById(`editor-wrapper-${id}`);
-    
+
     if (content.trim() === '') {
-        mdContainer.innerHTML = '<em class="text-gray-500">Double-click to edit Markdown</em>';
+        mdContainer.innerHTML = '<span class="markdown-placeholder">Double-click to edit Markdown</span>';
     } else {
         mdContainer.innerHTML = marked.parse(content);
     }
-    
+
     mdContainer.classList.remove('hidden');
     editorWrapper.classList.add('hidden');
 }
@@ -575,105 +1017,138 @@ function editMarkdown(id) {
     document.getElementById(`md-render-${id}`).classList.add('hidden');
     document.getElementById(`editor-wrapper-${id}`).classList.remove('hidden');
     const cell = cells.find(c => c.id === id);
-    cell.editor.focus();
+    if (cell && cell.editor) {
+        cell.editor.refresh();
+        cell.editor.focus();
+    }
 }
 
-// 6. UI Toggles & Utilities
+// 6. UI Toggles, File Actions & Utilities
+
 function toggleElement(id) {
     const el = document.getElementById(id);
-    if (el.style.display === 'none') el.style.display = 'flex';
-    else el.style.display = 'none';
+    if (!el) return;
+    el.classList.toggle('hidden');
 }
 
 function toggleLineNumbers() {
+    lineNumbersEnabled = !lineNumbersEnabled;
     for (const cell of cells) {
-        const state = cell.editor.getOption("lineNumbers");
-        cell.editor.setOption("lineNumbers", !state);
+        if (cell.editor) {
+            cell.editor.setOption('lineNumbers', lineNumbersEnabled);
+        }
     }
-}
-
-function toggleTheme() {
-    isDarkTheme = !isDarkTheme;
-    if (isDarkTheme) {
-        document.documentElement.classList.add('dark');
-        document.body.classList.remove('light-theme');
-    } else {
-        document.documentElement.classList.remove('dark');
-        document.body.classList.add('light-theme');
-    }
-    for (const cell of cells) {
-        cell.editor.setOption("theme", isDarkTheme ? 'material-ocean' : 'default');
-    }
-    logAction(`Theme toggled to ${isDarkTheme ? 'Dark' : 'Light'}`);
+    showToast(`Line numbers ${lineNumbersEnabled ? 'enabled' : 'hidden'}`, 'info');
 }
 
 function toggleFullscreen() {
     if (!document.fullscreenElement) {
         document.documentElement.requestFullscreen();
-    } else {
-        if (document.exitFullscreen) document.exitFullscreen();
+    } else if (document.exitFullscreen) {
+        document.exitFullscreen();
     }
 }
 
+function actionNewNotebook() {
+    const hasContent = cells.length > 1 || (cells[0] && cells[0].editor.getValue().trim() !== '');
+    if (hasContent && !confirm('Create a new blank notebook? Unsaved changes will be cleared.')) {
+        return;
+    }
+    resetNotebookCanvas('Untitled.ipynb');
+    showToast('New notebook created', 'info');
+}
+
+async function actionCloseAndHalt() {
+    if (!confirm('Reset the kernel and clear all cells in this session?')) return;
+    await actionRestartKernel();
+    sessionStorage.removeItem('computefabric_buffer');
+    resetNotebookCanvas('Untitled.ipynb');
+    showToast('Session cleared and kernel reset', 'info');
+}
+
+function resetNotebookCanvas(filename) {
+    document.getElementById('notebook-container').innerHTML = '';
+    cells = [];
+    cellCounter = 0;
+    execCounter = 0;
+    activeCellId = null;
+    currentFileHandle = null;
+    selectedCells.clear();
+    lastSelectedCellId = null;
+    updateNotebookTitle(filename);
+    addCell();
+    updateStatusUI();
+    saveBuffer();
+}
+
 async function actionRestartKernel() {
-    logAction("Kernel restarted");
-    showToast("Kernel restarted successfully", "success");
-    // Since our backend is simple exec(), restarting means we need an endpoint to reset globals
-    // For demo purposes, we fake it, but we should clear outputs
+    try {
+        const res = await fetch('/api/kernel/restart', { method: 'POST' });
+        if (!res.ok) throw new Error('Restart failed');
+        logAction('Local and cluster kernel restarted');
+        showToast('Kernel & cluster state reset', 'success');
+    } catch (err) {
+        console.error(err);
+        showToast('Failed to restart kernel', 'error');
+    }
 }
 
 function actionRestartClear() {
     actionRestartKernel();
     for (const cell of cells) {
         document.getElementById(`output-row-${cell.id}`).classList.add('hidden');
-        document.getElementById(`prompt-in-${cell.id}`).innerText = 'In [ ]:';
+        document.getElementById(`prompt-in-${cell.id}`).textContent = 'In [ ]';
+        const metaEl = document.getElementById(`exec-meta-${cell.id}`);
+        if (metaEl) metaEl.textContent = '';
         cell.executionCount = null;
+        cell.lastResult = null;
+        cell.lastDurationMs = null;
     }
-    cellCounter = cells.length; // Reset visual counter
-    showToast("Outputs cleared", "info");
+    execCounter = 0;
+    saveBuffer();
+    showToast('Kernel restarted & outputs cleared', 'info');
 }
 
 function interruptActiveCell() {
     if (!activeCellId) return;
     const select = document.getElementById(`agent-select-${activeCellId}`);
     if (!select) return;
-    
+    const cell = cells.find(c => c.id === activeCellId);
     const nodeId = select.value;
-    fetch('/api/interrupt/' + nodeId, { method: 'POST' })
-       .then(res => res.json())
-       .then(res => {
-           if (res.error) showToast(res.error, "warning");
-           else showToast("Interrupt signal sent to " + nodeId, "success");
-       })
-       .catch(() => showToast("Error sending interrupt", "error"));
+    fetch('/api/interrupt/' + encodeURIComponent(nodeId), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskId: cell ? cell.lastTaskId : null })
+    })
+        .then(res => res.json())
+        .then(res => {
+            if (res.error) showToast(res.error, 'warning');
+            else showToast('Interrupt signal sent to ' + nodeId, 'success');
+        })
+        .catch(() => showToast('Error sending interrupt', 'error'));
 }
 
 function shiftAgentSelect(direction) {
-    // Operate on selectedCells if any are selected, otherwise fall back to activeCellId
     const targets = selectedCells.size > 0 ? [...selectedCells] : (activeCellId ? [activeCellId] : []);
     if (targets.length === 0) return;
 
-    // Use the first target's dropdown as the cycling reference
     const refSelect = document.getElementById(`agent-select-${targets[0]}`);
     if (!refSelect || refSelect.options.length <= 1) {
-        showToast('No remote agents available to switch to', 'warning');
+        showToast('No remote workers available', 'warning');
         return;
     }
 
     let idx = refSelect.selectedIndex;
-    if (direction === 'next') {
-        idx = (idx + 1) % refSelect.options.length;
-    } else {
-        idx = (idx - 1 + refSelect.options.length) % refSelect.options.length;
-    }
+    idx = direction === 'next'
+        ? (idx + 1) % refSelect.options.length
+        : (idx - 1 + refSelect.options.length) % refSelect.options.length;
 
-    // Apply the same agent index to ALL targeted cells
     targets.forEach(cellId => {
         const sel = document.getElementById(`agent-select-${cellId}`);
         if (sel && sel.options[idx]) {
             sel.selectedIndex = idx;
             sel.value = sel.options[idx].value;
-            // Keep cell state in sync
+            syncAgentSelectStyle(sel);
             const cellState = cells.find(c => c.id === cellId);
             if (cellState) cellState.lastAgent = sel.value;
         }
@@ -681,10 +1156,12 @@ function shiftAgentSelect(direction) {
 
     const label = refSelect.options[idx].text;
     const isLocal = refSelect.options[idx].value === 'current';
-    const prefix = targets.length > 1 ? `${targets.length} cells` : '1 cell';
-    showToast(`⚡ ${prefix} → ${label}`, isLocal ? 'info' : 'success');
+    const prefix = targets.length > 1 ? `${targets.length} cells` : 'Target';
+    showToast(`${prefix} → ${label}`, isLocal ? 'info' : 'success');
     saveBuffer();
 }
+
+// ── Multi-Cell Selection & Status Bar ──────────────────────────────────────
 
 function toggleCellSelection(id, event) {
     event.stopPropagation();
@@ -692,10 +1169,8 @@ function toggleCellSelection(id, event) {
     if (!el) return;
 
     if (event.shiftKey && lastSelectedCellId && lastSelectedCellId !== id) {
-        // Range select between anchor and current
         const from = getCellIndex(lastSelectedCellId);
         const to = getCellIndex(id);
-        
         if (from !== -1 && to !== -1) {
             const [lo, hi] = from < to ? [from, to] : [to, from];
             for (let i = lo; i <= hi; i++) {
@@ -703,7 +1178,6 @@ function toggleCellSelection(id, event) {
                 document.getElementById(cells[i].id).classList.add('selected-cell');
             }
         } else {
-            // Anchor missing? Just select the current one
             selectedCells.add(id);
             el.classList.add('selected-cell');
             lastSelectedCellId = id;
@@ -719,6 +1193,16 @@ function toggleCellSelection(id, event) {
             lastSelectedCellId = id;
         }
     }
+    updateStatusUI();
+}
+
+function selectAllCells() {
+    cells.forEach(c => {
+        selectedCells.add(c.id);
+        const el = document.getElementById(c.id);
+        if (el) el.classList.add('selected-cell');
+    });
+    updateStatusUI();
 }
 
 function clearCellSelection() {
@@ -728,6 +1212,61 @@ function clearCellSelection() {
     });
     selectedCells.clear();
     lastSelectedCellId = null;
+    updateStatusUI();
+}
+
+function updateStatusUI() {
+    const countEl = document.getElementById('status-cell-count');
+    if (countEl) {
+        countEl.textContent = `${cells.length} cell${cells.length === 1 ? '' : 's'}`;
+    }
+
+    const badge = document.getElementById('selection-badge');
+    const badgeText = document.getElementById('selection-count-text');
+    const parallelBtn = document.getElementById('parallel-run-btn');
+    const statusSel = document.getElementById('status-selection-hint');
+
+    const selCount = selectedCells.size;
+    if (badge && badgeText) {
+        badge.classList.toggle('hidden', selCount === 0);
+        badgeText.textContent = `${selCount} selected`;
+    }
+    if (parallelBtn) {
+        parallelBtn.classList.toggle('has-selection', selCount > 0);
+    }
+    if (statusSel) {
+        if (selCount > 0) {
+            statusSel.classList.remove('hidden');
+            statusSel.textContent = `· ${selCount} selected (Esc to clear)`;
+        } else {
+            statusSel.classList.add('hidden');
+            statusSel.textContent = '';
+        }
+    }
+}
+
+function markDirty() {
+    const dot = document.getElementById('save-indicator');
+    if (!dot) return;
+    dot.classList.remove('saved');
+    dot.classList.add('dirty');
+    dot.title = 'Unsaved edits (buffered in session)';
+}
+
+function markSaved() {
+    const dot = document.getElementById('save-indicator');
+    if (!dot) return;
+    dot.classList.remove('dirty');
+    dot.classList.add('saved');
+    dot.title = 'Saved to disk';
+}
+
+function escapeHtml(str) {
+    return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
 }
 
 function logAction(msg) {
@@ -736,59 +1275,65 @@ function logAction(msg) {
 
 function showToast(msg, type = 'info') {
     const container = document.getElementById('toast-container');
-    const toastHtml = document.createElement('div');
-    toastHtml.className = `toast toast-${type}`;
-    toastHtml.innerText = msg;
-    container.appendChild(toastHtml);
-    setTimeout(() => toastHtml.classList.add('show'), 10);
-    
+    if (!container) return;
+    const toastEl = document.createElement('div');
+    toastEl.className = `toast toast-${type}`;
+    toastEl.textContent = msg;
+    container.appendChild(toastEl);
+    requestAnimationFrame(() => toastEl.classList.add('show'));
+
     setTimeout(() => {
-        toastHtml.classList.remove('show');
-        setTimeout(() => toastHtml.remove(), 300);
-    }, 3000);
+        toastEl.classList.remove('show');
+        setTimeout(() => toastEl.remove(), 200);
+    }, 2800);
 }
 
 function setupKeyboardShortcuts() {
     document.addEventListener('keydown', (e) => {
-        // Ctrl+S — Save notebook
         if ((e.ctrlKey || e.metaKey) && e.key === 's') {
             e.preventDefault();
             downloadIpynb();
         }
-        // Ctrl+. — Switch to next agent (active cell or selected cells)
         if ((e.ctrlKey || e.metaKey) && e.key === '.') {
             e.preventDefault();
             e.stopPropagation();
             shiftAgentSelect('next');
         }
-        // Ctrl+, — Switch to previous agent (active cell or selected cells)
         if ((e.ctrlKey || e.metaKey) && e.key === ',') {
             e.preventDefault();
             e.stopPropagation();
             shiftAgentSelect('prev');
         }
-        // Escape — Clear multi-cell selection
-        if (e.key === 'Escape' && selectedCells.size > 0) {
-            clearCellSelection();
-            showToast('Selection cleared', 'info');
+        if (e.key === 'Escape') {
+            if (document.getElementById('agents-modal')) {
+                closeAgentsModal();
+                return;
+            }
+            if (selectedCells.size > 0) {
+                clearCellSelection();
+                showToast('Selection cleared', 'info');
+            }
         }
     });
 }
 
-// 7. Agents Modal
+// 7. Cluster Workers Inspector Modal
+
 async function fetchAndShowAgents() {
-    showToast("Fetching active agents...", "info");
-    
     try {
-        const response = await fetch('http://localhost:5380/available');
-        if (!response.ok) throw new Error("Failed to fetch");
+        const response = await fetch('/api/available');
+        if (!response.ok) throw new Error('Failed to fetch');
         const json = await response.json();
-        
+
         const agents = (json.agents || []).filter(a => a.nodeId !== 'notebook-engine');
+        availableAgents = agents;
+        updateClusterBadge();
+        updateAllAgentDropdowns();
         showAgentsModal(agents);
     } catch (err) {
         console.error(err);
-        showToast("Error connecting to CommServer.", "error");
+        showAgentsModal(availableAgents);
+        showToast('Could not reach CommServer for live cluster data', 'warning');
     }
 }
 
@@ -796,156 +1341,178 @@ function showAgentsModal(agents) {
     const existing = document.getElementById('agents-modal');
     if (existing) existing.remove();
 
+    const totalCores = agents.reduce((sum, a) => sum + ((a.specs?.CPU?.physicalCores || a.specs?.CPU?.cores) || 0), 0);
+    const totalFreeRamGb = (agents.reduce((sum, a) => sum + ((a.specs?.RAM?.free || 0) / (1024 ** 3)), 0)).toFixed(1);
+    const totalFreeDiskGb = Math.round(agents.reduce((sum, a) => {
+        const d = (a.specs?.Disk && a.specs.Disk.length > 0) ? a.specs.Disk[0] : null;
+        return sum + ((d?.available || 0) / (1024 ** 3));
+    }, 0));
+    const totalBusyTasks = agents.reduce((sum, a) => sum + (a.activeTasks || 0), 0);
+
     const modal = document.createElement('div');
     modal.id = 'agents-modal';
-    modal.className = 'fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-6 overflow-y-auto font-sans opacity-0 transition-opacity duration-300';
-    
-    let html = `
-        <div class="bg-jupyter-panel border border-jupyter-border rounded-xl shadow-2xl w-full max-w-6xl max-h-[90vh] flex flex-col transform scale-95 transition-transform duration-300 m-auto mt-10" id="agents-modal-box">
-            <div class="flex items-center justify-between px-6 py-4 border-b border-jupyter-border bg-jupyter-panel/90 rounded-t-xl sticky top-0 z-10 backdrop-blur-md shrink-0">
-                <div class="flex items-center gap-3">
-                    <div class="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
-                        <svg class="w-5 h-5 cursor-pointer" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 002-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"></path></svg>
-                    </div>
-                    <h2 class="text-xl font-semibold text-white tracking-tight">Active Agents <span class="bg-jupyter-hover text-jupyter-textMuted px-2.5 py-0.5 rounded-full text-xs ml-2 align-middle font-mono border border-jupyter-border/50">${agents.length}</span></h2>
-                </div>
-                <button onclick="closeAgentsModal()" class="text-jupyter-textMuted hover:text-white p-2 rounded-lg hover:bg-jupyter-hover transition-colors">
-                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
-                </button>
-            </div>
-            
-            <div class="p-6 overflow-y-auto flex-1 flex flex-col gap-6 custom-scrollbar">
-    `;
+    modal.className = 'modal-backdrop';
+    modal.addEventListener('click', (e) => {
+        if (e.target === modal) closeAgentsModal();
+    });
+
+    let bodyHtml = '';
 
     if (agents.length === 0) {
-        html += `
-            <div class="flex flex-col items-center justify-center py-16 text-jupyter-textMuted">
-                <svg class="w-16 h-16 mb-4 opacity-20" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4"></path></svg>
-                <p class="text-lg font-medium">No Agents Connected</p>
-                <p class="text-sm mt-1">Start comm_server nodes to see them instantly appear here.</p>
+        bodyHtml = `
+            <div class="modal-empty">
+                <p class="modal-empty-title">No worker nodes connected</p>
+                <p class="modal-empty-sub">Start a ComputeAgent container on any machine on your LAN to pool compute.</p>
+                <pre class="modal-empty-code">docker compose -f docker-compose.worker.yml up --build -d</pre>
             </div>
         `;
     } else {
-        agents.forEach((agent) => {
+        bodyHtml = agents.map((agent) => {
             const specs = agent.specs || {};
             const cpu = specs.CPU || {};
             const ram = specs.RAM || {};
             const os = specs.OS || {};
             const disk = (specs.Disk && specs.Disk.length > 0) ? specs.Disk[0] : {};
+            const gpus = specs.GPU || [];
 
-            const lastSeenDate = new Date(agent.lastSeen || Date.now()).toLocaleTimeString();
+            const isBusy = (agent.activeTasks || 0) > 0;
+            const maxConcurrent = agent.maxConcurrent || 1;
+            const statusClass = isBusy ? 'busy' : 'idle';
+            const statusLabel = isBusy
+                ? `BUSY ${agent.activeTasks}/${maxConcurrent}`
+                : `IDLE 0/${maxConcurrent}`;
 
-            html += `
-                <div class="bg-jupyter-bg/50 border border-jupyter-border/50 rounded-xl overflow-hidden hover:border-jupyter-accent/40 transition-colors shadow-sm group shrink-0">
-                        <div class="bg-jupyter-panel/50 px-4 py-3 border-b border-jupyter-border/50 flex justify-between items-center">
-                            <div class="flex items-center gap-3">
-                                <span class="w-2.5 h-2.5 rounded-full bg-emerald-500 shadow-[0_0_8px_#10b981]"></span>
-                                <h3 class="font-mono font-medium text-white/90">${agent.nodeId}</h3>
-                            </div>
-                            <div class="flex items-center gap-4">
-                                <button onclick="runRemoteOnNode('${agent.nodeId}')" class="text-[11px] bg-jupyter-accent/20 hover:bg-jupyter-accent text-jupyter-accent hover:text-white px-2 py-1 rounded border border-jupyter-accent/30 transition-all font-medium uppercase tracking-wider">
-                                    Run Active Cell
-                                </button>
-                                <div class="text-[11px] text-jupyter-textMuted font-mono">Last Ping: ${lastSeenDate}</div>
-                            </div>
+            const totalRamGb = ram.total ? (ram.total / (1024 ** 3)).toFixed(1) : 0;
+            const freeRamGb = ram.free ? (ram.free / (1024 ** 3)).toFixed(1) : 0;
+            const usedRamPct = ram.total > 0 ? Math.min(100, Math.max(0, Math.round(((ram.total - ram.free) / ram.total) * 100))) : 0;
+            const diskTotalGb = disk.total || disk.size ? Math.round((disk.total || disk.size) / (1024 ** 3)) : 0;
+            const diskFreeGb = disk.available != null ? Math.round(disk.available / (1024 ** 3)) : 0;
+            const diskUsedPct = diskTotalGb > 0 ? Math.min(100, Math.max(0, Math.round(((diskTotalGb - diskFreeGb) / diskTotalGb) * 100))) : 0;
+            const cpuLoad = cpu.loadPercent !== undefined ? Math.min(100, Math.max(0, Math.round(cpu.loadPercent))) : null;
+            const lastSeen = new Date(agent.lastSeen || Date.now()).toLocaleTimeString();
+
+            const cpuTitle = `${cpu.manufacturer || ''} ${cpu.brand || ''}`.trim() || 'Unknown CPU';
+            const gpuTitle = gpus.length > 0 ? gpus.map(g => g.name).join(', ') : 'No GPU (CPU-Only)';
+            const gpuSub = gpus.length > 0 && gpus[0].memoryFreeMB != null
+                ? `${gpus[0].memoryFreeMB} / ${gpus[0].memoryTotalMB} MB VRAM free`
+                : `${os.platform || 'Linux'} ${os.arch || ''} · ${os.hostname || 'Container'}`.trim();
+
+            return `
+                <div class="worker-card">
+                    <div class="worker-card-header">
+                        <div class="worker-identity">
+                            <span class="worker-dot ${statusClass}"></span>
+                            <span class="worker-name">${escapeHtml(agent.nodeName || agent.nodeId)}</span>
+                            <span class="worker-id">${escapeHtml(agent.nodeId)} &middot; ${escapeHtml(agent.ip || 'LAN')}</span>
+                            <span class="worker-status-tag ${statusClass}">${statusLabel}</span>
                         </div>
-                    
-                    <div class="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-sm z-50">
-                        <div class="bg-jupyter-panel/30 border border-jupyter-border/30 rounded-lg p-3">
-                            <div class="text-xs text-jupyter-textMuted font-medium uppercase tracking-wider mb-2 flex items-center gap-2">
-                                <svg class="w-3.5 h-3.5 text-indigo-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h-2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9V9z"></path></svg>
-                                CPU Processor
-                            </div>
-                            <p class="text-white/80 font-medium">${cpu.manufacturer || 'Unknown'} ${cpu.brand || ''}</p>
-                            <p class="text-jupyter-textMuted mt-1">${cpu.cores || '?'} Cores @ ${cpu.speed || '?'}GHz</p>
+                        <div class="worker-actions">
+                            <span class="worker-ping">Ping ${escapeHtml(lastSeen)}</span>
+                            <button type="button" class="worker-run-btn" onclick="runRemoteOnNode('${escapeHtml(agent.nodeId)}')">Run Active Cell</button>
                         </div>
-
-                        <div class="bg-jupyter-panel/30 border border-jupyter-border/30 rounded-lg p-3">
-                            <div class="text-xs text-jupyter-textMuted font-medium uppercase tracking-wider mb-2 flex items-center gap-2">
-                                <svg class="w-3.5 h-3.5 text-sky-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9"></path></svg>
-                                Operating System
-                            </div>
-                            <p class="text-white/80 font-medium">${os.distro || 'Unknown OS'} ${os.release || ''}</p>
-                            <p class="text-jupyter-textMuted mt-1">${os.platform || '?'} (${os.arch || '?'})</p>
+                    </div>
+                    <div class="worker-spec-grid">
+                        <div class="worker-spec">
+                            <div class="worker-spec-label">CPU</div>
+                            <div class="worker-spec-primary" title="${escapeHtml(cpuTitle)}">${escapeHtml(cpuTitle)}</div>
+                            <div class="worker-spec-secondary">${cpu.physicalCores || cpu.cores || '?'} vCPUs @ ${escapeHtml(cpu.speed || '?')}${cpuLoad !== null ? ` · ${cpuLoad}%` : ''}</div>
+                            ${cpuLoad !== null ? `<div class="meter-track"><div class="meter-fill" style="width:${cpuLoad}%"></div></div>` : ''}
                         </div>
-
-                        <div class="bg-jupyter-panel/30 border border-jupyter-border/30 rounded-lg p-3">
-                            <div class="text-xs text-jupyter-textMuted font-medium uppercase tracking-wider mb-2 flex items-center gap-2">
-                                <svg class="w-3.5 h-3.5 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"></path></svg>
-                                Memory (RAM) / Storage
-                            </div>
-                            <p class="text-white/80 font-medium">${ram.total ? Math.round(ram.total / (1024 ** 3)) + ' GB Total' : 'Unknown'}</p>
-                            <p class="text-jupyter-textMuted mt-1">${ram.free ? Math.round(ram.free / (1024 ** 3)) + ' GB Free' : 'Unknown'}</p>
-                            <p class="text-jupyter-textMuted mt-1 border-t border-jupyter-border/50 pt-1 mt-2">${disk.size ? Math.round(disk.size / (1024 ** 3)) + ' GB Disk' : 'Unknown (' + (disk.type || 'Drive') + ')'}</p>
+                        <div class="worker-spec">
+                            <div class="worker-spec-label">RAM</div>
+                            <div class="worker-spec-primary">${totalRamGb ? `${freeRamGb} / ${totalRamGb} GB free` : 'Unknown'}</div>
+                            <div class="worker-spec-secondary">${usedRamPct}% used</div>
+                            ${totalRamGb ? `<div class="meter-track"><div class="meter-fill" style="width:${usedRamPct}%"></div></div>` : ''}
                         </div>
-
-                        <div class="bg-jupyter-panel/30 border border-jupyter-border/30 rounded-lg p-3">
-                            <div class="text-xs text-jupyter-textMuted font-medium uppercase tracking-wider mb-2 flex items-center gap-2">
-                                <svg class="w-3.5 h-3.5 text-orange-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.14 0M1.414 8.414c5.858-5.857 15.356-5.857 21.213 0"></path></svg>
-                                Network (WiFi)
-                            </div>
-                            <p class="text-white/80 font-medium">${specs.WiFi?.ssid || 'Ethernet/Other'}</p>
-                            <p class="text-jupyter-textMuted mt-1">Signal: ${specs.WiFi?.signal || 'N/A'}</p>
+                        <div class="worker-spec">
+                            <div class="worker-spec-label">Storage</div>
+                            <div class="worker-spec-primary">${diskTotalGb ? `${diskFreeGb} / ${diskTotalGb} GB free` : 'Unknown'}</div>
+                            <div class="worker-spec-secondary">${escapeHtml(disk.mount || '/')} · ${diskUsedPct}% used</div>
+                            ${diskTotalGb ? `<div class="meter-track"><div class="meter-fill" style="width:${diskUsedPct}%"></div></div>` : ''}
                         </div>
-
-                        <div class="bg-jupyter-panel/30 border border-jupyter-border/30 rounded-lg p-3">
-                            <div class="text-xs text-jupyter-textMuted font-medium uppercase tracking-wider mb-2 flex items-center gap-2">
-                                <svg class="w-3.5 h-3.5 text-rose-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
-                                Connection Speed
-                            </div>
-                            <p class="text-white/80 font-medium">${specs.Speed?.download || 'Pending...'}</p>
-                            <p class="text-jupyter-textMuted mt-1">Upload: ${specs.Speed?.upload || 'Pending...'}</p>
+                        <div class="worker-spec">
+                            <div class="worker-spec-label">GPU &amp; OS</div>
+                            <div class="worker-spec-primary" title="${escapeHtml(gpuTitle)}">${escapeHtml(gpuTitle)}</div>
+                            <div class="worker-spec-secondary">${escapeHtml(gpuSub)}</div>
                         </div>
                     </div>
                 </div>
             `;
-        });
+        }).join('');
     }
 
-    html += `
+    modal.innerHTML = `
+        <div class="modal-dialog" id="agents-modal-box" role="dialog" aria-modal="true" aria-label="Cluster Workers">
+            <div class="modal-header">
+                <div class="modal-title-group">
+                    <h2 class="modal-title">Cluster Workers</h2>
+                    <span class="modal-subtitle">${agents.length} online</span>
+                </div>
+                <button type="button" class="icon-btn" onclick="closeAgentsModal()" aria-label="Close">
+                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
             </div>
+            <div class="modal-stats-strip">
+                <div class="stat-cell">
+                    <div class="stat-label">Workers</div>
+                    <div class="stat-value">${agents.length}</div>
+                </div>
+                <div class="stat-cell">
+                    <div class="stat-label">CPU Cores</div>
+                    <div class="stat-value">${totalCores}</div>
+                </div>
+                <div class="stat-cell">
+                    <div class="stat-label">Free RAM</div>
+                    <div class="stat-value">${totalFreeRamGb} GB</div>
+                </div>
+                <div class="stat-cell">
+                    <div class="stat-label">Free Storage</div>
+                    <div class="stat-value">${totalFreeDiskGb} GB</div>
+                </div>
+            </div>
+            <div class="modal-body">${bodyHtml}</div>
         </div>
     `;
 
-    modal.innerHTML = html;
     document.body.appendChild(modal);
-    
-    requestAnimationFrame(() => {
-        modal.classList.remove('opacity-0');
-        document.getElementById('agents-modal-box').classList.remove('scale-95');
-        document.getElementById('agents-modal-box').classList.add('scale-100');
-    });
+    requestAnimationFrame(() => modal.classList.add('open'));
 }
 
 function closeAgentsModal() {
     const modal = document.getElementById('agents-modal');
     if (!modal) return;
-    
-    modal.classList.add('opacity-0');
-    document.getElementById('agents-modal-box').classList.remove('scale-100');
-    document.getElementById('agents-modal-box').classList.add('scale-95');
-    
-    setTimeout(() => {
-        modal.remove();
-    }, 300);
+    modal.classList.remove('open');
+    setTimeout(() => modal.remove(), 170);
 }
+
 function runRemoteOnNode(nodeId) {
     if (!activeCellId) {
-        showToast("No active cell to run", "error");
+        showToast('No active cell to run', 'error');
         return;
     }
     closeAgentsModal();
     const selectLabel = document.getElementById(`agent-select-${activeCellId}`);
-    if (selectLabel) selectLabel.value = nodeId;
+    if (selectLabel) {
+        selectLabel.value = nodeId;
+        syncAgentSelectStyle(selectLabel);
+    }
     runCell(activeCellId, true, nodeId);
+}
+
+function updateClusterBadge() {
+    const badge = document.getElementById('cluster-count-badge');
+    const pill = document.getElementById('cluster-btn');
+    if (badge) badge.textContent = String(availableAgents.length);
+    if (pill) pill.classList.toggle('has-workers', availableAgents.length > 0);
 }
 
 async function pollAgents() {
     try {
-        const response = await fetch('http://localhost:5380/available');
+        const response = await fetch('/api/available');
         if (response.ok) {
             const json = await response.json();
             availableAgents = (json.agents || []).filter(a => a.nodeId !== 'notebook-engine');
+            updateClusterBadge();
             updateAllAgentDropdowns();
         }
     } catch (e) {
@@ -957,16 +1524,16 @@ function updateAllAgentDropdowns() {
     const dropdowns = document.querySelectorAll('.agent-dropdown');
     dropdowns.forEach(select => {
         const currentVal = select.value;
-        select.innerHTML = '<option value="current">Local Kernel</option>';
+        select.innerHTML = '<option value="current">Local Kernel</option><option value="auto">Auto (Cluster)</option>';
         availableAgents.forEach(agent => {
             const opt = document.createElement('option');
             opt.value = agent.nodeId;
-            opt.textContent = `Agent: ${agent.nodeId.substring(0,8)}`;
+            const label = agent.nodeName || agent.nodeId.substring(0, 12);
+            const suffix = agent.nodeId.slice(-6);
+            opt.textContent = label.includes(suffix) ? `Worker: ${label}` : `Worker: ${label} (${suffix})`;
             select.appendChild(opt);
         });
 
-        // Determine the best value to restore:
-        // Priority: current dropdown val → cell's saved lastAgent → 'current'
         const cellId = select.id.replace('agent-select-', '');
         const cellState = cells.find(c => c.id === cellId);
         const savedAgent = cellState?.lastAgent;
@@ -975,21 +1542,25 @@ function updateAllAgentDropdowns() {
             v => v && Array.from(select.options).some(o => o.value === v)
         );
         select.value = preferred || 'current';
+        syncAgentSelectStyle(select);
     });
 }
 
+// 8. Persistence, Outputs & Export
 
-// 8. Persistence & Export
 function saveBuffer() {
     const state = {
+        filename: currentFilename,
         cellCounter,
+        execCounter,
         cells: cells.map(c => ({
             id: c.id,
             type: c.type,
             content: c.editor ? c.editor.getValue() : '',
             executionCount: c.executionCount,
             lastAgent: c.lastAgent,
-            lastResult: c.lastResult
+            lastResult: c.lastResult,
+            lastDurationMs: c.lastDurationMs
         }))
     };
     sessionStorage.setItem('computefabric_buffer', JSON.stringify(state));
@@ -1001,12 +1572,11 @@ function loadBuffer() {
     try {
         const state = JSON.parse(raw);
         if (!state.cells || state.cells.length === 0) return false;
-        
-        state.cells.forEach(c => {
-            addCell(-1, c.type, c.content, c);
-        });
-        
+
+        if (state.filename) updateNotebookTitle(state.filename);
+        state.cells.forEach(c => addCell(-1, c.type, c.content, c));
         cellCounter = state.cellCounter || cellCounter;
+        execCounter = state.execCounter || execCounter;
         return true;
     } catch {
         return false;
@@ -1017,30 +1587,30 @@ function renderOutputs(id, data, executionCount) {
     const outputRow = document.getElementById(`output-row-${id}`);
     const outputArea = document.getElementById(`output-${id}`);
     const outPrompt = document.getElementById(`prompt-out-${id}`);
-    
+
     outputArea.innerHTML = '';
-    outputArea.className = 'output-area'; 
-    
+    outputArea.className = 'output-area';
+
     const hasOutput = data.output && data.output.trim().length > 0;
     const hasImages = data.images && data.images.length > 0;
     const hasError = !!data.error;
 
     if (hasError) {
         outputRow.classList.remove('hidden');
-        outPrompt.innerText = '';
+        outPrompt.textContent = 'Error';
         outputArea.classList.add('output-error');
-        outputArea.textContent = data.error;
+        outputArea.textContent = stripAnsi(data.error);
     } else if (hasOutput || hasImages) {
         outputRow.classList.remove('hidden');
-        outPrompt.innerText = `Out[${executionCount}]:`;
-        
+        outPrompt.textContent = executionCount != null ? `Out [${executionCount}]` : 'Out';
+
         if (hasOutput) {
             const textBlock = document.createElement('pre');
             textBlock.className = 'output-text';
-            textBlock.textContent = data.output;
+            textBlock.textContent = stripAnsi(data.output);
             outputArea.appendChild(textBlock);
         }
-        
+
         if (hasImages) {
             data.images.forEach((imgBase64) => {
                 const imgWrapper = document.createElement('div');
@@ -1057,8 +1627,6 @@ function renderOutputs(id, data, executionCount) {
     }
 }
 
-let currentFileHandle = null;
-
 async function downloadIpynb(isSaveAs = false) {
     const notebook = {
         cells: [],
@@ -1073,40 +1641,40 @@ async function downloadIpynb(isSaveAs = false) {
 
     cells.forEach(c => {
         const cellData = {
-            cell_type: c.type === 'code' ? 'code' : 'markdown',
+            cell_type: c.type === 'code' ? 'code' : (c.type === 'raw' ? 'raw' : 'markdown'),
             metadata: {
-                computefabric_agent: c.lastAgent || "current"
+                computefabric_agent: c.lastAgent || 'current'
             },
             source: c.editor.getValue().split('\n').map((l, i, a) => l + (i < a.length - 1 ? '\n' : ''))
         };
-        
+
         if (c.type === 'code') {
             cellData.execution_count = c.executionCount || null;
             cellData.outputs = [];
-            
+
             if (c.lastResult) {
                 if (c.lastResult.error) {
                     cellData.outputs.push({
-                        output_type: "error",
-                        ename: "Error",
-                        evalue: "Execution Error",
+                        output_type: 'error',
+                        ename: 'Error',
+                        evalue: 'Execution Error',
                         traceback: c.lastResult.error.split('\n')
                     });
                 }
                 if (c.lastResult.output) {
                     cellData.outputs.push({
-                        output_type: "stream",
-                        name: "stdout",
+                        output_type: 'stream',
+                        name: 'stdout',
                         text: c.lastResult.output.split('\n').map((l, i, a) => l + (i < a.length - 1 ? '\n' : ''))
                     });
                 }
                 if (c.lastResult.images && c.lastResult.images.length > 0) {
                     c.lastResult.images.forEach(img => {
-                         cellData.outputs.push({
-                             output_type: "display_data",
-                             data: { "image/png": img },
-                             metadata: {}
-                         });
+                        cellData.outputs.push({
+                            output_type: 'display_data',
+                            data: { 'image/png': img },
+                            metadata: {}
+                        });
                     });
                 }
             }
@@ -1114,44 +1682,45 @@ async function downloadIpynb(isSaveAs = false) {
         notebook.cells.push(cellData);
     });
 
-
     const jsonString = JSON.stringify(notebook, null, 2);
+    const suggestedName = currentFilename || 'ComputeFabric.ipynb';
 
     try {
         if ('showSaveFilePicker' in window) {
             if (isSaveAs || !currentFileHandle) {
-                const options = {
-                    suggestedName: 'ComputeFabric.ipynb',
+                currentFileHandle = await window.showSaveFilePicker({
+                    suggestedName,
                     types: [{
                         description: 'Jupyter Notebook',
-                        accept: { 'application/x-ipynb+json': ['.ipynb'] },
-                    }],
-                };
-                currentFileHandle = await window.showSaveFilePicker(options);
+                        accept: { 'application/x-ipynb+json': ['.ipynb'] }
+                    }]
+                });
+                if (currentFileHandle.name) updateNotebookTitle(currentFileHandle.name);
             }
             const writable = await currentFileHandle.createWritable();
             await writable.write(jsonString);
             await writable.close();
-            logAction("Notebook exported and saved to disk via FilePicker API.");
-            showToast("Notebook saved successfully", "success");
+            markSaved();
+            logAction('Notebook exported and saved to disk via FilePicker API.');
+            showToast('Notebook saved', 'success');
         } else {
-            // Fallback for browsers that don't support the File System Access API
             const blob = new Blob([jsonString], { type: 'application/json' });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = 'ComputeFabric.ipynb';
+            a.download = suggestedName;
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
             URL.revokeObjectURL(url);
-            logAction("Notebook exported to .ipynb via standard download.");
-            showToast("Notebook saved successfully", "success");
+            markSaved();
+            logAction('Notebook exported to .ipynb via standard download.');
+            showToast('Notebook downloaded', 'success');
         }
     } catch (err) {
         if (err.name !== 'AbortError') {
             console.error(err);
-            showToast("Failed to save notebook", "error");
+            showToast('Failed to save notebook', 'error');
         }
     }
 }
@@ -1162,28 +1731,28 @@ async function processNotebookFile(file) {
         reader.onload = (event) => {
             try {
                 const notebook = JSON.parse(event.target.result);
-                if (!notebook.cells) throw new Error("Invalid notebook format");
+                if (!notebook.cells) throw new Error('Invalid notebook format');
 
-                // Clear existing cells and selection
                 document.getElementById('notebook-container').innerHTML = '';
                 cells = [];
                 cellCounter = 0;
+                execCounter = 0;
                 activeCellId = null;
                 selectedCells.clear();
                 lastSelectedCellId = null;
 
                 notebook.cells.forEach(c => {
-                    const type = c.cell_type === 'markdown' ? 'markdown' : 'code';
+                    const type = c.cell_type === 'markdown' ? 'markdown' : (c.cell_type === 'raw' ? 'raw' : 'code');
                     const source = Array.isArray(c.source) ? c.source.join('') : (c.source || '');
                     const executionCount = c.execution_count || null;
-                    const lastAgent = (c.metadata && c.metadata.computefabric_agent) ? c.metadata.computefabric_agent : "current";
-                    
+                    const lastAgent = (c.metadata && c.metadata.computefabric_agent) ? c.metadata.computefabric_agent : 'current';
+
                     const cellState = {
                         id: `cell-${++cellCounter}`,
-                        type: type,
+                        type,
                         content: source,
-                        executionCount: executionCount,
-                        lastAgent: lastAgent,
+                        executionCount,
+                        lastAgent,
                         lastResult: null
                     };
 
@@ -1208,19 +1777,18 @@ async function processNotebookFile(file) {
                     addCell(-1, type, source, cellState);
                 });
 
-                if (cells.length === 0) {
-                    addCell();
-                }
+                if (cells.length === 0) addCell();
 
-                showToast("Notebook loaded successfully", "success");
-                logAction(`Opened notebook: ${file.name}`);
                 updateNotebookTitle(file.name);
+                markSaved();
+                updateStatusUI();
                 saveBuffer();
+                showToast(`Opened ${file.name}`, 'success');
+                logAction(`Opened notebook: ${file.name}`);
                 resolve();
-
             } catch (err) {
                 console.error(err);
-                showToast("Error loading notebook file", "error");
+                showToast('Error loading notebook file', 'error');
                 reject(err);
             }
         };
@@ -1230,7 +1798,7 @@ async function processNotebookFile(file) {
 
 async function openNotebook() {
     if (cells.length > 1 || (cells.length === 1 && cells[0].editor.getValue().trim() !== '')) {
-        if (!confirm("Are you sure you want to open a new notebook? Any unsaved changes will be lost.")) {
+        if (!confirm('Open another notebook? Unsaved changes in the current notebook will be lost.')) {
             return;
         }
     }
@@ -1240,8 +1808,8 @@ async function openNotebook() {
             const [fileHandle] = await window.showOpenFilePicker({
                 types: [{
                     description: 'Jupyter Notebook',
-                    accept: { 'application/x-ipynb+json': ['.ipynb'] },
-                }],
+                    accept: { 'application/x-ipynb+json': ['.ipynb'] }
+                }]
             });
             currentFileHandle = fileHandle;
             const file = await fileHandle.getFile();
@@ -1261,16 +1829,17 @@ async function openNotebook() {
     } catch (err) {
         if (err.name !== 'AbortError') {
             console.error(err);
-            showToast("Failed to open notebook", "error");
+            showToast('Failed to open notebook', 'error');
         }
     }
 }
 
 function updateNotebookTitle(fileName) {
-    const titleVars = document.querySelectorAll('.text-jupyter-textMuted.font-normal');
-    for (const span of titleVars) {
-        if (span.innerText.includes('.ipynb')) {
-            span.innerText = fileName;
-        }
+    currentFilename = fileName || 'Untitled.ipynb';
+    const input = document.getElementById('notebook-filename');
+    if (input) {
+        input.value = currentFilename;
+        sizeFilenameInput(input);
     }
+    document.title = `${currentFilename} — ComputeFabric`;
 }

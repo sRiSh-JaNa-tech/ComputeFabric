@@ -1,202 +1,339 @@
 <!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en" data-theme="dark">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ComputeFabric Lab</title>
+    <title>ComputeFabric Notebook</title>
     <link rel="icon" type="image/x-icon" href="/static/images/favicon.ico">
     <link rel="shortcut icon" href="/static/images/favicon.ico">
-    
-    <!-- Premium Fonts -->
+
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-    
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+
     <!-- CodeMirror & Markdown -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/codemirror.min.css">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/theme/material-ocean.min.css">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/codemirror.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/python/python.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/markdown/markdown.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/addon/edit/matchbrackets.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/addon/edit/closebrackets.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-    
-    <!-- Tailwind CSS -->
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
-        tailwind.config = {
-            darkMode: 'class',
-            theme: {
-                extend: {
-                    fontFamily: {
-                        sans: ['Inter', 'sans-serif'],
-                        mono: ['JetBrains Mono', 'monospace'],
-                    },
-                    colors: {
-                        jupyter: {
-                            bg: '#0f172a',      // slate-900 
-                            panel: '#1e293b',   // slate-800
-                            border: '#334155',  // slate-700
-                            hover: '#334155',   // slate-700
-                            accent: '#6366f1',  // indigo-500
-                            text: '#f8fafc',    // slate-50 
-                            textMuted: '#94a3b8'// slate-400
-                        }
-                    }
-                }
-            }
-        }
-    </script>
+
     <link rel="stylesheet" href="/static/css/style.css">
 </head>
-<body class="bg-jupyter-bg text-jupyter-text font-sans h-screen flex flex-col overflow-hidden selection:bg-jupyter-accent selection:text-white">
-    
-    <!-- Toast Notification Container -->
-    <div id="toast-container" class="fixed bottom-4 right-4 z-50 flex flex-col gap-3 pointer-events-none"></div>
+<body>
+    <!-- Toast Stack -->
+    <div id="toast-container" class="toast-stack" aria-live="polite"></div>
 
-    <!-- Header & Menu Bar (Glassmorphism) -->
-    <header class="bg-jupyter-panel/95 backdrop-blur-md border-b border-jupyter-border flex flex-col shrink-0 select-none shadow-sm z-40 relative">
-        <!-- Logo & Title Row -->
-        <div class="flex items-center gap-3 px-5 py-3">
-            <!-- Icon -->
-            <div class="w-8 h-8 rounded-lg overflow-hidden shadow-lg shadow-indigo-500/20 flex-shrink-0">
-                <img src="/static/images/computefabric.png" alt="ComputeFabric Logo" class="w-full h-full object-cover">
+    <!-- Top Application Bar -->
+    <header class="app-header">
+        <div class="header-left">
+            <div class="brand-lockup">
+                <img src="/static/images/computefabric.png" alt="ComputeFabric" class="brand-mark">
+                <span class="brand-name">ComputeFabric</span>
             </div>
-            <div class="flex flex-col">
-                <div class="text-[15px] font-semibold tracking-tight text-white flex items-center gap-3">
-                    ComputeFabric
-                    <span class="text-jupyter-textMuted font-normal">Untitled.ipynb</span>
-                    <span class="text-[10px] uppercase font-bold tracking-wider bg-emerald-500/10 text-emerald-400 px-2 py-0.5 rounded-full border border-emerald-500/20">Trusted</span>
+            <span class="header-slash">/</span>
+            <input
+                type="text"
+                id="notebook-filename"
+                class="filename-input"
+                value="Untitled.ipynb"
+                spellcheck="false"
+                aria-label="Notebook filename"
+                title="Click to rename notebook"
+            />
+            <span id="save-indicator" class="save-dot" title="All changes buffered locally"></span>
+
+            <nav class="menubar" id="top-menu" aria-label="Notebook menu">
+                <div class="menu-dropdown" data-menu="file">
+                    <button type="button" class="menu-trigger">File</button>
+                    <div class="menu-panel">
+                        <button type="button" class="menu-item" onclick="actionNewNotebook()">
+                            <span>New Notebook</span>
+                        </button>
+                        <button type="button" class="menu-item" onclick="openNotebook()">
+                            <span>Open&hellip;</span>
+                        </button>
+                        <div class="menu-sep"></div>
+                        <button type="button" class="menu-item" onclick="downloadIpynb()">
+                            <span>Save Notebook</span>
+                            <kbd>Ctrl+S</kbd>
+                        </button>
+                        <button type="button" class="menu-item" onclick="downloadIpynb(true)">
+                            <span>Save Notebook As&hellip;</span>
+                        </button>
+                        <div class="menu-sep"></div>
+                        <button type="button" class="menu-item menu-item-danger" onclick="actionCloseAndHalt()">
+                            <span>Reset &amp; Clear Buffer</span>
+                        </button>
+                    </div>
                 </div>
-            </div>
+
+                <div class="menu-dropdown" data-menu="edit">
+                    <button type="button" class="menu-trigger">Edit</button>
+                    <div class="menu-panel">
+                        <button type="button" class="menu-item" onclick="actionCutCell()">
+                            <span>Cut Cell</span>
+                        </button>
+                        <button type="button" class="menu-item" onclick="actionCopyCell()">
+                            <span>Copy Cell</span>
+                        </button>
+                        <button type="button" class="menu-item" onclick="actionPasteCell()">
+                            <span>Paste Cell Below</span>
+                        </button>
+                        <div class="menu-sep"></div>
+                        <button type="button" class="menu-item" onclick="selectAllCells()">
+                            <span>Select All Cells</span>
+                        </button>
+                        <button type="button" class="menu-item" onclick="clearCellSelection()">
+                            <span>Clear Selection</span>
+                            <kbd>Esc</kbd>
+                        </button>
+                        <div class="menu-sep"></div>
+                        <button type="button" class="menu-item menu-item-danger" onclick="actionDeleteCell()">
+                            <span>Delete Cell</span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="menu-dropdown" data-menu="view">
+                    <button type="button" class="menu-trigger">View</button>
+                    <div class="menu-panel">
+                        <button type="button" class="menu-item" onclick="toggleElement('toolbar')">
+                            <span>Toggle Toolbar</span>
+                        </button>
+                        <button type="button" class="menu-item" onclick="toggleLineNumbers()">
+                            <span>Toggle Line Numbers</span>
+                        </button>
+                        <button type="button" class="menu-item" onclick="toggleTheme()">
+                            <span>Switch Color Theme</span>
+                        </button>
+                        <div class="menu-sep"></div>
+                        <button type="button" class="menu-item" onclick="toggleFullscreen()">
+                            <span>Toggle Fullscreen</span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="menu-dropdown" data-menu="run">
+                    <button type="button" class="menu-trigger">Run</button>
+                    <div class="menu-panel">
+                        <button type="button" class="menu-item" onclick="runActiveCell()">
+                            <span>Run Selected Cell</span>
+                            <kbd>Shift+Enter</kbd>
+                        </button>
+                        <button type="button" class="menu-item" onclick="runSelectedParallel()">
+                            <span>Distribute Selected in Parallel</span>
+                        </button>
+                        <div class="menu-sep"></div>
+                        <button type="button" class="menu-item" onclick="runAllAbove()">
+                            <span>Run All Above</span>
+                        </button>
+                        <button type="button" class="menu-item" onclick="runAllBelow()">
+                            <span>Run Selected &amp; Below</span>
+                        </button>
+                        <button type="button" class="menu-item" onclick="runAllCells()">
+                            <span>Run All Cells</span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="menu-dropdown" data-menu="kernel">
+                    <button type="button" class="menu-trigger">Kernel</button>
+                    <div class="menu-panel">
+                        <button type="button" class="menu-item" onclick="interruptActiveCell()">
+                            <span>Interrupt Active Task</span>
+                        </button>
+                        <div class="menu-sep"></div>
+                        <button type="button" class="menu-item" onclick="actionRestartKernel()">
+                            <span>Restart Kernel</span>
+                        </button>
+                        <button type="button" class="menu-item" onclick="actionRestartClear()">
+                            <span>Restart &amp; Clear All Outputs</span>
+                        </button>
+                    </div>
+                </div>
+            </nav>
         </div>
-        
-        <!-- Menu Row -->
-        <nav class="flex px-3 pb-1.5 text-[13px] relative font-medium text-jupyter-textMuted" id="top-menu">
-            <!-- File Menu -->
-            <div class="relative group menu-dropdown">
-                <button class="px-3 py-1.5 hover:bg-jupyter-hover hover:text-white rounded-md transition-colors">File</button>
-                <div class="absolute left-0 mt-0 w-56 bg-jupyter-panel border border-jupyter-border rounded-lg shadow-xl hidden group-hover:block py-1.5 backdrop-blur-xl">
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="logAction('New Notebook created')">New Notebook</button>
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="openNotebook()">Open...</button>
-                    <div class="h-px bg-jupyter-border my-1.5"></div>
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="downloadIpynb()">Save Notebook</button>
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="downloadIpynb(true)">Save Notebook As...</button>
-                    <div class="h-px bg-jupyter-border my-1.5"></div>
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-red-500 hover:text-white text-red-400" onclick="logAction('Closed and Halted')">Close and Halt</button>
-                </div>
-            </div>
-            
-            <!-- Edit Menu -->
-            <div class="relative group menu-dropdown">
-                <button class="px-3 py-1.5 hover:bg-jupyter-hover hover:text-white rounded-md transition-colors">Edit</button>
-                <div class="absolute left-0 mt-0 w-48 bg-jupyter-panel border border-jupyter-border rounded-lg shadow-xl hidden group-hover:block py-1.5">
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="actionCutCell()">Cut Cells</button>
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="actionCopyCell()">Copy Cells</button>
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="actionPasteCell()">Paste Cells Below</button>
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-red-500 hover:text-white text-red-400" onclick="actionDeleteCell()">Delete Cells</button>
-                </div>
+
+        <div class="header-right">
+            <button type="button" id="cluster-btn" class="cluster-pill" onclick="fetchAndShowAgents()" title="Inspect connected cluster workers">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2" y="3" width="20" height="7" rx="1.5"/>
+                    <rect x="2" y="14" width="20" height="7" rx="1.5"/>
+                    <line x1="6" y1="6.5" x2="6.01" y2="6.5"/>
+                    <line x1="6" y1="17.5" x2="6.01" y2="17.5"/>
+                </svg>
+                <span>Cluster</span>
+                <span id="cluster-count-badge" class="cluster-count">0</span>
+            </button>
+
+            <div class="header-divider"></div>
+
+            <div id="pyVersion" class="kernel-indicator" title="Kernel status">
+                <span id="kernel-status" class="kernel-dot"></span>
+                <span id="pyText" class="kernel-version">Python 3.11</span>
             </div>
 
-            <!-- View Menu -->
-            <div class="relative group menu-dropdown">
-                <button class="px-3 py-1.5 hover:bg-jupyter-hover hover:text-white rounded-md transition-colors">View</button>
-                <div class="absolute left-0 mt-0 w-48 bg-jupyter-panel border border-jupyter-border rounded-lg shadow-xl hidden group-hover:block py-1.5">
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="toggleElement('toolbar')">Toggle Toolbar</button>
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="toggleLineNumbers()">Toggle Line Numbers</button>
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="toggleFullscreen()">Toggle Fullscreen</button>
-                </div>
-            </div>
-
-            <!-- Run Menu -->
-            <div class="relative group menu-dropdown">
-                <button class="px-3 py-1.5 hover:bg-jupyter-hover hover:text-white rounded-md transition-colors">Run</button>
-                <div class="absolute left-0 mt-0 w-56 bg-jupyter-panel border border-jupyter-border rounded-lg shadow-xl hidden group-hover:block py-1.5">
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white flex justify-between group-hover/btn" onclick="runActiveCell()"><span>Run Selected Cell</span><span class="text-jupyter-border group-hover:text-white/70">Shift+Enter</span></button>
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="runAllCells()">Run All Cells</button>
-                </div>
-            </div>
-
-            <!-- Kernel Menu -->
-            <div class="relative group menu-dropdown">
-                <button class="px-3 py-1.5 hover:bg-jupyter-hover hover:text-white rounded-md transition-colors">Kernel</button>
-                <div class="absolute left-0 mt-0 w-56 bg-jupyter-panel border border-jupyter-border rounded-lg shadow-xl hidden group-hover:block py-1.5">
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="logAction('Kernel Interrupted')">Interrupt Kernel</button>
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="actionRestartKernel()">Restart Kernel</button>
-                    <button class="w-full text-left px-4 py-1.5 hover:bg-jupyter-accent hover:text-white" onclick="actionRestartClear()">Restart & Clear Output</button>
-                </div>
-            </div>
-            
-            <!-- Agents & Python Status Indicator -->
-            <div class="ml-auto flex items-center px-4 gap-4 text-jupyter-textMuted text-[12px] font-mono">
-                <button onclick="fetchAndShowAgents()" class="flex items-center gap-2 px-3 py-1.5 rounded-md bg-jupyter-hover hover:bg-jupyter-border text-white transition-colors cursor-pointer text-[13px] font-sans shadow-sm" title="View Active Agents">
-                    <span class="italic font-serif opacity-70">i</span> <span class="font-medium">Agents</span>
-                </button>
-                <div id = "pyVersion" class="flex items-center gap-2">
-                    <div class="w-2 h-2 rounded-full bg-emerald-500 shadow-[0_0_8px_#10b981]" id="kernel-status" title="Kernel Idle"></div>
-                    <p id = "pyText">Python 3.12</p>
-                </div>
-            </div>
-        </nav>
+            <button type="button" id="theme-toggle-btn" class="icon-btn" onclick="toggleTheme()" aria-label="Toggle color theme" title="Switch light / dark theme">
+                <svg id="theme-icon-sun" class="icon-sm hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="4"/>
+                    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+                </svg>
+                <svg id="theme-icon-moon" class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+                </svg>
+            </button>
+        </div>
     </header>
 
-    <!-- Toolbar Icons (Sleek Glass Look) -->
-    <div id="toolbar" class="bg-jupyter-bg/80 backdrop-blur-md border-b border-jupyter-border px-4 py-2 flex items-center gap-1.5 shrink-0 z-30 flex-wrap shadow-sm">
-        <!-- Save -->
-        <button class="toolbar-btn group relative" onclick="downloadIpynb()" aria-label="Save Notebook">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"></path></svg>
-            <span class="tooltip">Save Notebook</span>
-        </button>
-        <!-- Add -->
-        <button class="toolbar-btn group relative" onclick="addCellBelow()" aria-label="Add Cell">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path></svg>
-            <span class="tooltip">Add Cell</span>
-        </button>
-        
-        <div class="w-px h-5 bg-jupyter-border mx-2"></div>
-        
-        <!-- Cut/Copy/Paste -->
-        <button class="toolbar-btn group relative" onclick="actionCutCell()" aria-label="Cut Cell">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.121 15.536c-1.171 1.952-3.07 1.952-4.242 0-1.172-1.953-1.172-5.119 0-7.072 1.171-1.952 3.07-1.952 4.242 0M8 10.5h4m-4 3h4m9-1.5a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
-        </button>
-        <button class="toolbar-btn group relative" onclick="actionCopyCell()" aria-label="Copy Cell">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"></path></svg>
-        </button>
-        <button class="toolbar-btn group relative" onclick="actionPasteCell()" aria-label="Paste Cell">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"></path></svg>
-        </button>
+    <!-- Action Toolbar -->
+    <div id="toolbar" class="toolbar">
+        <div class="toolbar-group">
+            <button type="button" class="tb-btn tb-btn-labeled" onclick="addCellBelow('code')" title="Add Code Cell below">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+                <span>Code</span>
+            </button>
+            <button type="button" class="tb-btn tb-btn-labeled" onclick="addCellBelow('markdown')" title="Add Markdown Cell below">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+                <span>Markdown</span>
+            </button>
+        </div>
 
-        <div class="w-px h-5 bg-jupyter-border mx-2"></div>
-        
-        <!-- Run / Stop / Restart -->
-        <button class="toolbar-btn group relative text-emerald-400 hover:text-emerald-300" onclick="runActiveCell()" aria-label="Run Cell">
-            <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 20 20"><path d="M4 4l12 6-12 6z"></path></svg>
-            <span class="tooltip">Run (Shift+Enter)</span>
-        </button>
-        <button class="toolbar-btn group relative text-rose-400 hover:text-rose-300" onclick="interruptActiveCell()" aria-label="Stop Execution">
-            <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M3 5a2 2 0 012-2h10a2 2 0 012 2v10a2 2 0 01-2 2H5a2 2 0 01-2-2V5zm3 2a1 1 0 00-1 1v4a1 1 0 001 1h4a1 1 0 001-1V8a1 1 0 00-1-1H6z" clip-rule="evenodd"></path></svg>
-        </button>
-        <button class="toolbar-btn group relative text-jupyter-textMuted" onclick="actionRestartKernel()" aria-label="Restart Kernel">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
-        </button>
+        <div class="tb-sep"></div>
 
-        <div class="w-px h-5 bg-jupyter-border mx-2"></div>
+        <div class="toolbar-group">
+            <button type="button" class="tb-btn tb-btn-run" onclick="runActiveCell()" aria-label="Run Cell" title="Run Selected Cell (Shift+Enter)">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4l14 8-14 8V4z"/></svg>
+                <span>Run</span>
+            </button>
+            <button type="button" class="tb-btn" onclick="runAllCells()" aria-label="Run All" title="Run All Cells">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="5 4 13 12 5 20 5 4"/>
+                    <line x1="17" y1="5" x2="17" y2="19"/>
+                </svg>
+            </button>
+            <button type="button" class="tb-btn tb-btn-danger" onclick="interruptActiveCell()" aria-label="Interrupt" title="Interrupt Active Execution">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>
+            </button>
+            <button type="button" class="tb-btn" onclick="actionRestartKernel()" aria-label="Restart Kernel" title="Restart Kernel & Reset Cluster State">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+                    <path d="M3 3v5h5"/>
+                </svg>
+            </button>
+        </div>
 
-        <!-- Cell Type Dropdown -->
-        <select id="global-cell-type" class="text-[13px] bg-jupyter-panel border border-jupyter-border text-jupyter-text rounded-md focus:ring-2 focus:ring-jupyter-accent focus:border-jupyter-accent outline-none px-3 py-1.5 cursor-pointer shadow-sm ml-2 transition-all">
-            <option value="code">Code</option>
-            <option value="markdown">Markdown</option>
-            <option value="raw">Raw</option>
-        </select>
+        <div class="tb-sep"></div>
+
+        <div class="toolbar-group">
+            <button type="button" class="tb-btn" onclick="downloadIpynb()" aria-label="Save Notebook" title="Save Notebook (Ctrl+S)">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
+                    <polyline points="17 21 17 13 7 13 7 21"/>
+                    <polyline points="7 3 7 8 15 8"/>
+                </svg>
+            </button>
+            <button type="button" class="tb-btn" onclick="actionCutCell()" aria-label="Cut Cell" title="Cut Active Cell">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="6" cy="6" r="3"/>
+                    <circle cx="6" cy="18" r="3"/>
+                    <line x1="20" y1="4" x2="8.12" y2="15.88"/>
+                    <line x1="14.47" y1="14.48" x2="20" y2="20"/>
+                    <line x1="8.12" y1="8.12" x2="12" y2="12"/>
+                </svg>
+            </button>
+            <button type="button" class="tb-btn" onclick="actionCopyCell()" aria-label="Copy Cell" title="Copy Active Cell">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="9" y="9" width="13" height="13" rx="2"/>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                </svg>
+            </button>
+            <button type="button" class="tb-btn" onclick="actionPasteCell()" aria-label="Paste Cell" title="Paste Cell Below">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>
+                    <rect x="8" y="2" width="8" height="4" rx="1"/>
+                </svg>
+            </button>
+        </div>
+
+        <div class="toolbar-spacer"></div>
+
+        <div class="toolbar-group">
+            <div id="selection-badge" class="selection-chip hidden">
+                <span id="selection-count-text">0 selected</span>
+                <button type="button" class="selection-clear-btn" onclick="clearCellSelection()" title="Clear selection (Esc)">&times;</button>
+            </div>
+
+            <button type="button" id="parallel-run-btn" class="tb-btn tb-btn-parallel" onclick="runSelectedParallel()" title="Distribute selected cells across cluster workers in parallel">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+                </svg>
+                <span>Distribute Parallel</span>
+            </button>
+
+            <div class="tb-sep"></div>
+
+            <!-- Cell Type Segmented Control -->
+            <div class="segmented-control" role="group" aria-label="Active cell type">
+                <button type="button" class="seg-btn active" data-cell-type="code" onclick="changeActiveCellType('code')">Code</button>
+                <button type="button" class="seg-btn" data-cell-type="markdown" onclick="changeActiveCellType('markdown')">Markdown</button>
+                <button type="button" class="seg-btn" data-cell-type="raw" onclick="changeActiveCellType('raw')">Raw</button>
+            </div>
+            <!-- Hidden native select kept for backwards-compatible scripts -->
+            <select id="global-cell-type" class="sr-only" onchange="changeActiveCellType(this.value)" aria-hidden="true" tabindex="-1">
+                <option value="code">Code</option>
+                <option value="markdown">Markdown</option>
+                <option value="raw">Raw</option>
+            </select>
+        </div>
     </div>
 
-    <!-- Main Notebook Area -->
-    <main class="flex-1 overflow-y-auto w-full flex justify-center pb-32 pt-6 relative" id="main-scroll-area">
-        <div id="notebook-container" class="w-full max-w-[1440px] flex flex-col gap-3 px-10">
-            <!-- Cells injected via JS -->
+    <!-- Main Notebook Document Canvas -->
+    <main class="notebook-viewport" id="main-scroll-area">
+        <div class="notebook-sheet">
+            <div id="notebook-container" class="cell-list">
+                <!-- Cells injected via JS -->
+            </div>
+
+            <!-- Quiet inline insert strip at bottom of document -->
+            <div class="sheet-footer-insert">
+                <div class="insert-line"></div>
+                <div class="insert-actions">
+                    <button type="button" class="insert-pill" onclick="addCell(-1, 'code')">
+                        <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                        Code
+                    </button>
+                    <button type="button" class="insert-pill" onclick="addCell(-1, 'markdown')">
+                        <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                        Markdown
+                    </button>
+                </div>
+                <div class="insert-line"></div>
+            </div>
         </div>
     </main>
 
-    <script src="../static/js/main.js"></script>
-    <script src = "../static/js/getVersion.js"></script>
+    <!-- Compact Status Bar -->
+    <footer class="status-bar">
+        <div class="status-left">
+            <span id="status-ws" class="status-item" title="CommServer WebSocket status">
+                <span class="ws-dot" id="ws-status-dot"></span>
+                <span id="ws-status-text">CommServer</span>
+            </span>
+            <span class="status-sep">&middot;</span>
+            <span id="status-cell-count" class="status-item tabular">1 cell</span>
+            <span id="status-selection-hint" class="status-item hidden"></span>
+        </div>
+        <div class="status-right">
+            <span class="shortcut-hint"><kbd>Shift+Enter</kbd> Run</span>
+            <span class="shortcut-hint"><kbd>Ctrl+.</kbd> Next Target</span>
+            <span class="shortcut-hint"><kbd>Ctrl+S</kbd> Save</span>
+        </div>
+    </footer>
+
+    <script src="/static/js/main.js"></script>
+    <script src="/static/js/getVersion.js"></script>
 </body>
 </html>

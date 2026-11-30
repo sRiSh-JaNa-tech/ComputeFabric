@@ -1,0 +1,40 @@
+name: computefabric-head
+
+services:
+  comm_server:
+    build:
+      context: ./comm_server
+    image: computefabric-comm-server:latest
+    container_name: cf-comm-server
+    restart: unless-stopped
+    ports:
+      # Single exposed port for Notebook UI, browser WS, and worker WebSockets
+      - "8000:8000"
+    environment:
+      PORT: "5380"
+      PUBLIC_PORT: "8000"
+      NOTEBOOK_UPSTREAM_URL: "http://notebook:8000"
+      SQLITE_DB_PATH: "/app/data/computefabric.db"
+      CF_CLUSTER_TOKEN: "${CF_CLUSTER_TOKEN:-computefabric-lan-secret}"
+      CF_CLUSTER_NAME: "${CF_CLUSTER_NAME:-ComputeFabric-LAN}"
+      ENABLE_LAN_DISCOVERY: "false"
+    volumes:
+      - comm_data:/app/data
+
+  notebook:
+    build:
+      context: ./ComputeFabricNotebook
+    image: computefabric-notebook:latest
+    container_name: cf-notebook
+    restart: unless-stopped
+    environment:
+      PORT: "8000"
+      COMM_SERVER_URL: "http://comm_server:5380"
+      COMM_SERVER_PUBLIC_PORT: "8000"
+      CF_CLUSTER_TOKEN: "${CF_CLUSTER_TOKEN:-computefabric-lan-secret}"
+      FLASK_DEBUG: "false"
+    depends_on:
+      - comm_server
+
+volumes:
+  comm_data:

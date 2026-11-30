@@ -1,0 +1,23 @@
+name: computefabric-worker
+
+services:
+  worker:
+    build:
+      context: ./ComputeAgent
+    image: computefabric-worker:latest
+    restart: unless-stopped
+    environment:
+      PORT: "5000"
+      # Outbound-only connection to the Head Computer's single port (8000).
+      # Zero inbound ports are opened on worker devices.
+      COMM_SERVER_URL: "${COMM_SERVER_URL:-ws://host.docker.internal:8000}"
+      CF_CLUSTER_TOKEN: "${CF_CLUSTER_TOKEN:-computefabric-lan-secret}"
+      CF_NODE_NAME: "${CF_NODE_NAME:-}"
+      CF_MAX_CONCURRENT_TASKS: "${CF_MAX_CONCURRENT_TASKS:-2}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    deploy:
+      resources:
+        limits:
+          cpus: "${WORKER_CPUS:-4.0}"
+          memory: "${WORKER_MEMORY:-4G}"

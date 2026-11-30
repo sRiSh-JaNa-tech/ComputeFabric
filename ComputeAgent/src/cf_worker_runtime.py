@@ -1,0 +1,147 @@
+import base64
+import concurrent.futures
+import math
+import uuid
+
+import cloudpickle
+
+
+class WorkerRemoteFuture:
+    """Represents an asynchronous task dispatched through the Head CommServer."""
+
+    def __init__(self, future, task_id: str, target: str):
+        self._future = future
+        self.task_id = task_id
+        self.target = target
+
+    def result(self, timeout=None):
+        return self._future.result(timeout=timeout)
+
+    def done(self) -> bool:
+        return self._future.done()
+
+
+class WorkerComputeFabricRuntime:
+    """Provides `cf.map`, `cf.submit`, `cf.gather`, and `cf.cluster_info` inside worker cells."""
+
+    def __init__(self, rpc_call):
+        self._rpc_call = rpc_call
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=32)
+
+    def cluster_info(self):
+        resp = self._rpc_call("cluster_info", {}, timeout=10)
+        agents = resp.get("agents", [])
+        summary = []
+        for a in agents:
+            specs = a.get("specs") or {}
+            cpu = specs.get("CPU") or {}
+            ram = specs.get("RAM") or {}
+            summary.append(
+                {
+                    "nodeId": a.get("nodeId"),
+                    "nodeName": a.get("nodeName") or a.get("nodeId"),
+                    "ip": a.get("ip"),
+                    "status": a.get("status", "idle"),
+                    "activeTasks": a.get("activeTasks", 0),
+                    "maxConcurrent": a.get("maxConcurrent", 1),
+                    "cores": cpu.get("physicalCores") or cpu.get("cores") or 1,
+                    "cpuLoadPercent": cpu.get("loadPercent"),
+                    "ramFreeGB": round((ram.get("free") or 0) / (1024 ** 3), 2),
+                    "ramTotalGB": round((ram.get("total") or 0) / (1024 ** 3), 2),
+                }
+            )
+        return summary
+
+    def _execute_callable(self, fn, args, kwargs, target="auto", timeout=300):
+        task_id = f"cf-submit-{uuid.uuid4().hex[:10]}"
+        payload = {
+            "mode": "callable",
+            "fn_b64": base64.b64encode(cloudpickle.dumps(fn)).decode("ascii"),
+            "args_b64": base64.b64encode(cloudpickle.dumps(args)).decode("ascii"),
+            "kwargs_b64": base64.b64encode(cloudpickle.dumps(kwargs)).decode("ascii"),
+        }
+        data = self._rpc_call(
+            "execute",
+            {
+                "type": "execute",
+                "nodeId": target,
+                "taskId": task_id,
+                "payload": payload,
+                "timeoutMs": int(timeout * 1000),
+            },
+            timeout=timeout + 15,
+        )
+        if data.get("output"):
+            print(data["output"], end="" if data["output"].endswith("\n") else "\n", flush=True)
+        if data.get("error"):
+            raise RuntimeError(f"Remote execution error on {data.get('nodeName')}: {data['error']}")
+        if data.get("result_b64"):
+            return cloudpickle.loads(base64.b64decode(data["result_b64"].encode("ascii")))
+        return None
+
+    def submit(self, fn, *args, target="auto", timeout=300, **kwargs) -> WorkerRemoteFuture:
+        task_id = f"cf-future-{uuid.uuid4().hex[:10]}"
+        fut = self._executor.submit(self._execute_callable, fn, args, kwargs, target, timeout)
+        return WorkerRemoteFuture(fut, task_id=task_id, target=target)
+
+    def gather(self, futures, timeout=None):
+        return [f.result(timeout=timeout) for f in futures]
+
+    def map(self, fn, items, chunk_size=None, timeout=300):
+        item_list = list(items)
+        if not item_list:
+            return []
+
+        workers = self.cluster_info()
+        if not workers:
+            return [fn(x) for x in item_list]
+
+        total_slots = max(1, sum(max(1, w.get("maxConcurrent", 1)) for w in workers))
+        if chunk_size is None:
+            num_chunks = min(len(item_list), total_slots * 2)
+            chunk_size = max(1, math.ceil(len(item_list) / num_chunks))
+
+        chunks = [item_list[i : i + chunk_size] for i in range(0, len(item_list), chunk_size)]
+        fn_b64 = base64.b64encode(cloudpickle.dumps(fn)).decode("ascii")
+        batch_id = f"batch-{uuid.uuid4().hex[:8]}"
+        batch_tasks = [
+            {
+                "taskId": f"cf-map-{uuid.uuid4().hex[:8]}-{idx}",
+                "type": "execute",
+                "payload": {
+                    "mode": "map_chunk",
+                    "fn_b64": fn_b64,
+                    "items_b64": base64.b64encode(cloudpickle.dumps(chunk)).decode("ascii"),
+                },
+            }
+            for idx, chunk in enumerate(chunks)
+        ]
+
+        body = self._rpc_call(
+            "distribute_batch",
+            {
+                "batchId": batch_id,
+                "tasks": batch_tasks,
+                "maxRetries": 2,
+                "timeoutMs": int(timeout * 1000),
+            },
+            timeout=timeout + 20,
+        )
+        results = body.get("results", [])
+        combined = []
+        used_nodes = set()
+        for r in results:
+            if r.get("nodeName"):
+                used_nodes.add(r["nodeName"])
+            if r.get("output"):
+                print(r["output"], end="" if r["output"].endswith("\n") else "\n", flush=True)
+            if r.get("error"):
+                raise RuntimeError(f"Distributed chunk {r.get('index')} failed: {r['error']}")
+            chunk_res = cloudpickle.loads(base64.b64decode(r["result_b64"].encode("ascii")))
+            combined.extend(chunk_res)
+
+        print(
+            f"[cf.map] Completed {len(item_list)} item(s) across {len(used_nodes)} worker(s): {', '.join(sorted(used_nodes))}",
+            flush=True,
+        )
+        return combined

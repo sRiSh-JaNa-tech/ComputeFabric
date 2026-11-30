@@ -1,27 +1,22 @@
 # ComputeAgent
 
-The distributed worker node for the ComputeFabric ecosystem.
+The containerized distributed worker node for the ComputeFabric LAN swarm.
 
-## 🚀 Overview
-ComputeAgent is a lightweight Python service that runs on any machine you wish to contribute to the computing swarm. It connects to the `CommServer`, broadcasts its hardware capabilities, and waits for code execution tasks from the `ComputeFabric Notebook`.
+## Overview
+ComputeAgent runs inside a CPU-first Python 3.11 Docker container on any laptop on your local network. It connects to the Head Computer's `comm_server` over WebSockets, streams hardware telemetry (CPU, RAM, disk, optional GPU), executes notebook cells, and runs parallel `cf.map()` / `cf.submit()` tasks in an isolated `ProcessPoolExecutor`.
 
-## 🛠️ Features
-- **Streaming Output**: Uses a custom `StreamingCapture` system to pipe real-time logs back to the master node.
-- **Hardware Telemetry**: Automatically reports CPU (model, cores), RAM (total, available), and storage metrics.
-- **Thread-Safe Execution**: Runs tasks in isolated threads with dedicated global scopes.
-- **Interactive Prompts**: Supports remote user input requests.
+## Running with Docker Desktop
 
-## 📥 Installation
-1. Ensure you have Python 3.11 installed.
-2. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-3. Configure the `CommServer` URL in `src/agent.py`.
-4. Run the agent:
-   ```bash
-   python src/agent.py
-   ```
+```powershell
+$env:COMM_SERVER_URL="ws://<HEAD_LAN_IP>:8000"
+$env:CF_CLUSTER_TOKEN="computefabric-lan-secret"
+$env:CF_NODE_NAME="laptop-worker-1"
+docker compose -f docker-compose.worker.yml up --build -d
+```
 
-## 🏗️ Architecture
-The agent uses a combination of `websocket-client` for real-time communication and `psutil` for resource monitoring. It implements a robust signal handling system for graceful shutdowns and task interruptions.
+Zero inbound host ports are published by worker containers; all communication runs over the outbound WebSocket to the Head's single port `8000`.
+
+## Health & Telemetry Endpoints
+- `/health` — Container healthcheck
+- `/status` — Connection state and worker concurrency
+- `/specs` — Live CPU/RAM/Disk/OS/GPU snapshot

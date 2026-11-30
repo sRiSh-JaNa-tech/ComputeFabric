@@ -1,0 +1,9 @@
+venv
+__pycache__
+*.pyc
+output
+Scripts
+dev_supp
+catboost_info
+.env
+*.log

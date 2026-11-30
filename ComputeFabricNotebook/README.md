@@ -1,30 +1,20 @@
 # ComputeFabric Notebook
 
-The central command center and primary UI for the ComputeFabric ecosystem.
+The containerized web notebook and cluster orchestration UI for ComputeFabric.
 
-## 🚀 Overview
-A Flask-based web application that provides a familiar notebook-style interface for writing and executing Python code. It orchestrates local and remote execution by communicating with the `CommServer`.
+## Overview
+A Flask-based web interface (served via Waitress on port `8000`) providing a Jupyter-style notebook with CodeMirror editors, live WebSocket output streaming, Matplotlib capture, `.ipynb` import/export, and the `cf` Python distributed runtime.
 
-## 🛠️ Features
-- **Modern UI**: Dark-themed, glassmorphic design built with Tailwind CSS.
-- **Dynamic Execution**: Switch execution targets (local or remote agents) on a per-cell basis.
-- **Rich Media Support**: Integrated support for Matplotlib, Seaborn, and other data visualization libraries.
-- **Import Broadcasting**: Automatically syncs imports across the entire computing swarm.
-- **Global State Sync**: Uses the `CommServer` to persist and sync variables across nodes.
+## Features
+- **Per-Cell Execution Targets**: Run on `Local Kernel`, `Auto (Cluster)` (load-aware worker selection), or any specific connected worker container.
+- **Parallel Execution**: Use `cf.map()`, `cf.submit()`, and `cf.gather()` in Python, or select multiple cells and click **Distribute Selected Cells in Parallel**.
+- **Cluster State Sync**: Synchronizes imports and variables across the Head Notebook and all worker containers via `comm_server`'s embedded SQLite store.
 
-## 📥 Installation
-1. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-2. Start the notebook:
-   ```bash
-   python main.py
-   ```
-3. Open `http://localhost:8000` in your browser.
+## Running with Docker Desktop
+Start the entire Head stack (`comm_server` + `notebook`) from the repository root:
 
-## ⌨️ Shortcuts
-- `Shift + Enter`: Execute Cell
-- `Ctrl + .`: Next Agent
-- `Ctrl + ,`: Previous Agent
-- `Ctrl + S`: Save Notebook State
+```powershell
+docker compose -f docker-compose.head.yml up --build -d
+```
+
+Open `http://localhost:8000` (or `http://<HEAD_LAN_IP>:8000` on your LAN).

@@ -33,6 +33,12 @@ __pycache__/
 .env.local
 .env.*.local
 
+# SQLite Databases
+data/
+*.db
+*.db-wal
+*.db-shm
+
 # IDEs
 .vscode/
 .idea/
