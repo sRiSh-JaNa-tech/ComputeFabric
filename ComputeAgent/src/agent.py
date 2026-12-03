@@ -470,6 +470,7 @@ class AgentState:
         self.active_ws = None
         self.evicted = False
         self.evict_reason = None
+        self.force_fast_reconnect = False
         self.heal_count = 0
         self.last_heal_reason = None
 
@@ -847,6 +848,15 @@ def _dispatch_incoming_message(ws, message):
             reason = data.get("reason") or "Removed from cluster by Head"
             _handle_eviction(reason, ws)
             return
+        if msg_type == "reconnect":
+            agent_log("[Reconnect] Requested by Head; resetting WebSocket...")
+            state.retry_count = 0
+            state.force_fast_reconnect = True
+            try:
+                ws.close()
+            except Exception:
+                pass
+            return
         if msg_type == "interrupt":
             agent_log("Interrupt received!")
             import ctypes
@@ -1052,8 +1062,12 @@ def start_agent():
         except Exception as e:
             agent_log(f"Agent error: {e}")
 
-        state.retry_count += 1
-        time.sleep(min(15, 2 + state.retry_count))
+        if state.force_fast_reconnect:
+            state.force_fast_reconnect = False
+            time.sleep(0.2)
+        else:
+            state.retry_count += 1
+            time.sleep(min(15, 2 + state.retry_count))
 
 
 @app.route("/")

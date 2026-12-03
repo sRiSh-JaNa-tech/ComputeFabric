@@ -572,6 +572,14 @@ def _execute_local_code(code: str, task_id: str):
     }
 
 
+@app.after_request
+def _disable_ui_cache(response):
+    if request.path == "/" or request.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+
 @app.route("/")
 def read_root():
     return render_template("index.html")
@@ -649,6 +657,11 @@ def api_delete_cloud_node(cloud_id):
 @app.route("/api/nodes/<node_id>/remove", methods=["POST"])
 def api_remove_node(node_id):
     return _proxy_comm("POST", f"/nodes/{node_id}/remove", request.get_json(silent=True) or {})
+
+
+@app.route("/api/nodes/<node_id>/reconnect", methods=["POST"])
+def api_reconnect_node(node_id):
+    return _proxy_comm("POST", f"/nodes/{node_id}/reconnect", request.get_json(silent=True) or {})
 
 
 @app.route("/api/nodes/blocked", methods=["GET"])

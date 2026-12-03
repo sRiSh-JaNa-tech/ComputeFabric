@@ -20,7 +20,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/addon/edit/closebrackets.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 
-    <link rel="stylesheet" href="/static/css/style.css">
+    <link rel="stylesheet" href="/static/css/style.css?v=20261203c">
 </head>
 <body>
     <!-- Toast Stack -->
@@ -207,15 +207,9 @@
         <div class="tb-sep"></div>
 
         <div class="toolbar-group">
-            <button type="button" class="tb-btn tb-btn-run" onclick="runActiveCell()" aria-label="Run Cell" title="Run Selected Cell (Shift+Enter)">
+            <button type="button" class="tb-btn tb-btn-run" onclick="runAllCells()" aria-label="Run All Cells" title="Run All Cells">
                 <svg class="icon-sm" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4l14 8-14 8V4z"/></svg>
                 <span>Run</span>
-            </button>
-            <button type="button" class="tb-btn" onclick="runAllCells()" aria-label="Run All" title="Run All Cells">
-                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                    <polygon points="5 4 13 12 5 20 5 4"/>
-                    <line x1="17" y1="5" x2="17" y2="19"/>
-                </svg>
             </button>
             <button type="button" class="tb-btn tb-btn-danger" onclick="interruptActiveCell()" aria-label="Interrupt" title="Interrupt Active Execution">
                 <svg class="icon-sm" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>
@@ -269,16 +263,23 @@
                 <button type="button" class="selection-clear-btn" onclick="clearCellSelection()" title="Clear selection (Esc)">&times;</button>
             </div>
 
-            <div class="tb-tooltip-wrap">
-                <button type="button" id="parallel-run-btn" class="tb-btn tb-btn-parallel" onclick="runSelectedParallel()" aria-describedby="parallel-run-tooltip" disabled>
-                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
-                    </svg>
-                    <span>Distribute Parallel</span>
-                </button>
-                <div id="parallel-run-tooltip" class="tb-tooltip" role="tooltip">
-                    <div class="tb-tooltip-title">Distribute Selected Cells in Parallel</div>
-                    <div class="tb-tooltip-body">Select one or more code cells via their left gutters (or Shift+Click) to enable. Runs all selected cells at the same time across connected cluster workers.</div>
+            <div class="toolbar-parallel-cluster">
+                <div id="toolbar-run-timer" class="run-timer-chip hidden" aria-live="polite" title="Latest execution status and runtime">
+                    <span class="run-timer-dot"></span>
+                    <span id="toolbar-run-timer-text" class="tabular">0.0s</span>
+                </div>
+
+                <div class="tb-tooltip-wrap">
+                    <button type="button" id="parallel-run-btn" class="tb-btn tb-btn-parallel" onclick="runSelectedParallel()" aria-describedby="parallel-run-tooltip" disabled>
+                        <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+                        </svg>
+                        <span>Distribute Parallel</span>
+                    </button>
+                    <div id="parallel-run-tooltip" class="tb-tooltip" role="tooltip">
+                        <div class="tb-tooltip-title">Distribute Selected Cells in Parallel</div>
+                        <div class="tb-tooltip-body">Select one or more code cells via their left gutters (or Shift+Click) to enable. Runs all selected cells at the same time across connected cluster workers.</div>
+                    </div>
                 </div>
             </div>
 
@@ -342,7 +343,7 @@
         </div>
     </footer>
 
-    <script src="/static/js/main.js"></script>
-    <script src="/static/js/getVersion.js"></script>
+    <script src="/static/js/main.js?v=20261203c"></script>
+    <script src="/static/js/getVersion.js?v=20261203c"></script>
 </body>
 </html>

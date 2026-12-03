@@ -162,7 +162,7 @@ function generateCellHtml(id, type = 'code') {
                         <div class="cell-select-dot"></div>
                     </div>
 
-                    <button type="button" class="cell-play-button" id="play-btn-${id}" onclick="runCell('${id}', true, document.getElementById('agent-select-${id}').value); event.stopPropagation();" title="Run cell (Shift+Enter)">
+                    <button type="button" class="cell-play-button" id="play-btn-${id}" onclick="runCell('${id}', false, document.getElementById('agent-select-${id}').value); event.stopPropagation();" title="Run cell (stays on cell; Shift+Enter advances)">
                         ${PLAY_ICON_SVG}
                     </button>
 
@@ -179,7 +179,6 @@ function generateCellHtml(id, type = 'code') {
                 </div>
 
                 <div class="cell-header-right">
-                    <span class="cell-type-tag" id="type-tag-${id}">${cellTypeShortLabel(type)}</span>
                     <div class="cell-controls">
                         <button type="button" class="cell-ctrl-btn" onclick="moveCellUp('${id}', event)" title="Move cell up">
                             <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>
@@ -194,6 +193,7 @@ function generateCellHtml(id, type = 'code') {
                             <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                         </button>
                     </div>
+                    <span class="cell-type-tag" id="type-tag-${id}">${cellTypeShortLabel(type)}</span>
                 </div>
             </div>
 
@@ -267,7 +267,11 @@ function addCell(index = -1, type = 'code', content = '', restoreState = null) {
     const container = document.getElementById('notebook-container');
 
     if (index === -1 || index >= cells.length) {
-        container.insertAdjacentHTML('beforeend', html);
+        if (index > 0 && index === cells.length && document.getElementById(cells[index - 1].id)) {
+            document.getElementById(cells[index - 1].id).insertAdjacentHTML('afterend', html);
+        } else {
+            container.insertAdjacentHTML('beforeend', html);
+        }
         cells.push(cellState);
     } else {
         const refId = cells[index].id;
@@ -337,7 +341,11 @@ function addCell(index = -1, type = 'code', content = '', restoreState = null) {
         }
     });
 
-    setActiveCell(id);
+    if (!restoreState) {
+        setActiveCell(id);
+    } else {
+        setActiveCell(id, false);
+    }
     updateAllAgentDropdowns();
 
     if (initialAgent) {
@@ -387,7 +395,11 @@ function addCellBelow(type = 'code') {
 function insertCellAfter(id, event) {
     if (event) event.stopPropagation();
     const idx = getCellIndex(id);
-    addCell(idx === -1 ? -1 : idx + 1, 'code');
+    const newId = addCell(idx === -1 ? -1 : idx + 1, 'code');
+    const newEl = document.getElementById(newId);
+    if (newEl) {
+        newEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
 }
 
 function onCellAgentChanged(id, selectEl) {
@@ -626,7 +638,7 @@ async function connectCommServer() {
 }
 
 function renderDistributedProgress(data) {
-    const targetCellId = activeCellId || (cells[0] && cells[0].id);
+    const targetCellId = currentlyRunningCellId || activeCellId || (cells[0] && cells[0].id);
     if (!targetCellId) return;
     const outputRow = document.getElementById(`output-row-${targetCellId}`);
     const outputArea = document.getElementById(`output-${targetCellId}`);
@@ -724,7 +736,70 @@ function updateCellExecMeta(id, data, nodeId, durationMs) {
     metaEl.textContent = parts.join(' · ');
 }
 
-async function runCell(id, advanceFocus = true, nodeId = 'current') {
+let runTimerInterval = null;
+let runTimerHideTimeout = null;
+let runTimerFadeTimeout = null;
+let runTimerStartedAt = 0;
+let runTimerPrefix = 'Running';
+let batchRunTimerDepth = 0;
+let currentlyRunningCellId = null;
+
+function setToolbarRunTimerPrefix(prefix) {
+    runTimerPrefix = prefix || 'Running';
+    const textEl = document.getElementById('toolbar-run-timer-text');
+    if (textEl && runTimerStartedAt > 0) {
+        const sec = ((performance.now() - runTimerStartedAt) / 1000).toFixed(1);
+        textEl.textContent = `${runTimerPrefix} · ${sec}s`;
+    }
+}
+
+function startToolbarRunTimer(prefix = 'Running') {
+    const chip = document.getElementById('toolbar-run-timer');
+    const textEl = document.getElementById('toolbar-run-timer-text');
+    if (!chip || !textEl) return;
+
+    if (runTimerInterval) clearInterval(runTimerInterval);
+    if (runTimerHideTimeout) clearTimeout(runTimerHideTimeout);
+    if (runTimerFadeTimeout) clearTimeout(runTimerFadeTimeout);
+
+    runTimerStartedAt = performance.now();
+    runTimerPrefix = prefix || 'Running';
+    chip.classList.remove('hidden', 'fading', 'done', 'error');
+    chip.classList.add('running');
+    textEl.textContent = `${runTimerPrefix} · 0.0s`;
+
+    runTimerInterval = setInterval(() => {
+        const sec = ((performance.now() - runTimerStartedAt) / 1000).toFixed(1);
+        textEl.textContent = `${runTimerPrefix} · ${sec}s`;
+    }, 100);
+}
+
+function stopToolbarRunTimer(isError = false, durationMs = null, summaryLabel = null) {
+    const chip = document.getElementById('toolbar-run-timer');
+    const textEl = document.getElementById('toolbar-run-timer-text');
+    if (!chip || !textEl) return;
+
+    if (runTimerInterval) {
+        clearInterval(runTimerInterval);
+        runTimerInterval = null;
+    }
+
+    const elapsed = durationMs != null ? durationMs : (performance.now() - runTimerStartedAt);
+    chip.classList.remove('running', 'hidden', 'fading', 'done', 'error');
+    chip.classList.add(isError ? 'error' : 'done');
+    const verb = summaryLabel || (isError ? 'Failed' : 'Ran');
+    textEl.textContent = `${verb} · ${formatDuration(elapsed)}`;
+
+    runTimerFadeTimeout = setTimeout(() => {
+        chip.classList.add('fading');
+    }, 20000);
+    runTimerHideTimeout = setTimeout(() => {
+        chip.classList.add('hidden');
+        chip.classList.remove('fading');
+    }, 20400);
+}
+
+async function runCell(id, advanceFocus = false, nodeId = 'current') {
     const cell = cells.find(c => c.id === id);
     if (!cell) return;
 
@@ -743,6 +818,9 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
         return;
     }
 
+    const scrollArea = document.getElementById('main-scroll-area');
+    const savedScrollTop = scrollArea ? scrollArea.scrollTop : 0;
+
     logAction('Running code cell...');
     const inPrompt = document.getElementById(`prompt-in-${id}`);
     const outPrompt = document.getElementById(`prompt-out-${id}`);
@@ -758,6 +836,10 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
     outputRow.classList.add('hidden');
     setCellRunningState(id, true);
     setKernelBusy(true);
+    currentlyRunningCellId = id;
+
+    const ownsTimer = batchRunTimerDepth === 0;
+    if (ownsTimer) startToolbarRunTimer('Running');
 
     const taskId = (window.crypto && crypto.randomUUID)
         ? crypto.randomUUID()
@@ -765,6 +847,7 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
     cell.lastTaskId = taskId;
 
     const startedAt = performance.now();
+    let hadError = false;
 
     try {
         const url = nodeId === 'current' ? '/api/execute' : `/api/execute/${encodeURIComponent(nodeId)}`;
@@ -825,6 +908,7 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
         if (!response.ok && !data.error) {
             data.error = `HTTP ${response.status}: Execution failed`;
         }
+        hadError = Boolean(data.error);
 
         const elapsedMs = performance.now() - startedAt;
         cell.executionCount = ++execCounter;
@@ -842,6 +926,7 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
             syncAgentSelectStyle(agentSel);
         }
     } catch (err) {
+        hadError = true;
         console.error(err);
         inPrompt.textContent = 'In [ ]';
         if (metaEl) metaEl.textContent = 'error';
@@ -850,9 +935,15 @@ async function runCell(id, advanceFocus = true, nodeId = 'current') {
         outputArea.textContent = 'Network Error: Could not connect to kernel.';
         showToast('Execution failed', 'error');
     } finally {
+        const elapsedMs = performance.now() - startedAt;
+        if (currentlyRunningCellId === id) currentlyRunningCellId = null;
         setCellRunningState(id, false);
         setKernelBusy(false);
+        if (ownsTimer) stopToolbarRunTimer(hadError, elapsedMs);
         saveBuffer();
+        if (!advanceFocus && scrollArea) {
+            requestAnimationFrame(() => { scrollArea.scrollTop = savedScrollTop; });
+        }
     }
 
     if (advanceFocus) advanceToNextCell(id);
@@ -870,37 +961,108 @@ function advanceToNextCell(currentId) {
 function runActiveCell() {
     if (activeCellId) {
         const nodeId = document.getElementById(`agent-select-${activeCellId}`).value;
-        runCell(activeCellId, true, nodeId);
+        runCell(activeCellId, false, nodeId);
     }
 }
 
 async function runAllCells() {
-    logAction('Running all cells sequentially...');
-    showToast('Running all cells…', 'info');
-    for (const cell of cells) {
-        if (cell.type === 'code') {
-            const nodeId = document.getElementById(`agent-select-${cell.id}`).value;
-            await runCell(cell.id, false, nodeId);
-        } else if (cell.type === 'markdown') {
-            renderMarkdown(cell.id, cell.editor.getValue());
+    const scrollArea = document.getElementById('main-scroll-area');
+    const savedScrollTop = scrollArea ? scrollArea.scrollTop : 0;
+    const snapshot = [...cells];
+    const codeCells = snapshot.filter(c => c.type === 'code');
+    const totalCode = codeCells.length;
+
+    logAction(`Running all ${snapshot.length} cells sequentially...`);
+    showToast(`Running all ${totalCode} code cell${totalCode === 1 ? '' : 's'}…`, 'info');
+    batchRunTimerDepth++;
+    const startedAt = performance.now();
+    startToolbarRunTimer(totalCode > 0 ? `Running 0/${totalCode}` : 'Running All');
+
+    // Mark every code cell as queued before execution begins so progress is unambiguous
+    codeCells.forEach(c => {
+        const inPrompt = document.getElementById(`prompt-in-${c.id}`);
+        const metaEl = document.getElementById(`exec-meta-${c.id}`);
+        const outRow = document.getElementById(`output-row-${c.id}`);
+        const outArea = document.getElementById(`output-${c.id}`);
+        if (inPrompt) inPrompt.textContent = 'In [ ]';
+        if (metaEl) metaEl.textContent = 'queued…';
+        if (outArea) {
+            outArea.innerHTML = '';
+            outArea.className = 'output-area';
+        }
+        if (outRow) outRow.classList.add('hidden');
+    });
+
+    let hadError = false;
+    let completedCode = 0;
+    try {
+        for (const cell of snapshot) {
+            if (cell.type === 'code') {
+                completedCode++;
+                setToolbarRunTimerPrefix(`Running ${completedCode}/${totalCode}`);
+                const sel = document.getElementById(`agent-select-${cell.id}`);
+                const nodeId = sel ? sel.value : 'current';
+                await runCell(cell.id, false, nodeId);
+                if (cell.lastResult?.error) hadError = true;
+            } else if (cell.type === 'markdown') {
+                renderMarkdown(cell.id, cell.editor.getValue());
+            }
+        }
+        showToast(
+            hadError ? `All ${totalCode} cells finished with errors` : `All ${totalCode} cells completed`,
+            hadError ? 'warning' : 'success'
+        );
+    } finally {
+        batchRunTimerDepth = Math.max(0, batchRunTimerDepth - 1);
+        const summary = hadError
+            ? `Failed (${completedCode}/${totalCode})`
+            : `Ran ${totalCode} cell${totalCode === 1 ? '' : 's'}`;
+        stopToolbarRunTimer(hadError, performance.now() - startedAt, summary);
+        if (scrollArea) {
+            requestAnimationFrame(() => { scrollArea.scrollTop = savedScrollTop; });
         }
     }
-    showToast('All cells completed', 'success');
 }
 
 async function runAllAbove() {
     const targetIdx = getCellIndex(activeCellId);
-    for (let i = 0; i < targetIdx; i++) {
-        const nodeId = document.getElementById(`agent-select-${cells[i].id}`).value;
-        await runCell(cells[i].id, false, nodeId);
+    batchRunTimerDepth++;
+    const startedAt = performance.now();
+    startToolbarRunTimer('Running');
+    let hadError = false;
+    try {
+        for (let i = 0; i < targetIdx; i++) {
+            const cell = cells[i];
+            if (cell.type === 'code') {
+                const nodeId = document.getElementById(`agent-select-${cell.id}`).value;
+                await runCell(cell.id, false, nodeId);
+                if (cell.lastResult?.error) hadError = true;
+            }
+        }
+    } finally {
+        batchRunTimerDepth = Math.max(0, batchRunTimerDepth - 1);
+        stopToolbarRunTimer(hadError, performance.now() - startedAt);
     }
 }
 
 async function runAllBelow() {
     const targetIdx = getCellIndex(activeCellId);
-    for (let i = targetIdx; i < cells.length; i++) {
-        const nodeId = document.getElementById(`agent-select-${cells[i].id}`).value;
-        await runCell(cells[i].id, false, nodeId);
+    batchRunTimerDepth++;
+    const startedAt = performance.now();
+    startToolbarRunTimer('Running');
+    let hadError = false;
+    try {
+        for (let i = targetIdx; i < cells.length; i++) {
+            const cell = cells[i];
+            if (cell.type === 'code') {
+                const nodeId = document.getElementById(`agent-select-${cell.id}`).value;
+                await runCell(cell.id, false, nodeId);
+                if (cell.lastResult?.error) hadError = true;
+            }
+        }
+    } finally {
+        batchRunTimerDepth = Math.max(0, batchRunTimerDepth - 1);
+        stopToolbarRunTimer(hadError, performance.now() - startedAt);
     }
 }
 
@@ -924,7 +1086,9 @@ async function runSelectedParallel() {
     logAction(`Distributing ${codeCells.length} cell(s) in parallel across cluster...`);
     showToast(`Distributing ${codeCells.length} cell(s) in parallel…`, 'info');
     setKernelBusy(true);
+    startToolbarRunTimer('Parallel');
     const startedAt = performance.now();
+    let parallelError = false;
 
     const payloadCells = codeCells.map(cell => {
         const taskId = (window.crypto && crypto.randomUUID)
@@ -964,6 +1128,7 @@ async function runSelectedParallel() {
         results.forEach(res => {
             const cell = cells.find(c => c.id === res.cellId);
             if (!cell) return;
+            if (res.error) parallelError = true;
             cell.executionCount = ++execCounter;
             cell.lastResult = res;
             cell.lastDurationMs = elapsedMs;
@@ -973,11 +1138,13 @@ async function runSelectedParallel() {
         });
         showToast(`Parallel run finished (${results.length} cell${results.length === 1 ? '' : 's'})`, 'success');
     } catch (err) {
+        parallelError = true;
         console.error(err);
         showToast('Parallel execution failed', 'error');
     } finally {
         codeCells.forEach(c => setCellRunningState(c.id, false));
         setKernelBusy(false);
+        stopToolbarRunTimer(parallelError, performance.now() - startedAt);
         saveBuffer();
     }
 }
@@ -1350,6 +1517,7 @@ function setupKeyboardShortcuts() {
 
 // 7. Cluster Workers Inspector Modal
 
+let disconnectedAgents = [];
 let savedCloudNodes = [];
 let blockedClusterNodes = [];
 let cloudPanelOpen = false;
@@ -1365,6 +1533,7 @@ async function fetchAndShowAgents(silent = false) {
         const json = await availRes.json();
 
         const agents = (json.agents || []).filter(a => a.nodeId !== 'notebook-engine');
+        disconnectedAgents = (json.disconnected || []).filter(a => a.nodeId !== 'notebook-engine');
         availableAgents = agents;
 
         if (cloudRes && cloudRes.ok) {
@@ -1378,11 +1547,11 @@ async function fetchAndShowAgents(silent = false) {
 
         updateClusterBadge();
         updateAllAgentDropdowns();
-        showAgentsModal(agents, savedCloudNodes, blockedClusterNodes);
+        showAgentsModal(agents, disconnectedAgents, savedCloudNodes, blockedClusterNodes);
     } catch (err) {
         console.error(err);
         if (!silent) {
-            showAgentsModal(availableAgents, savedCloudNodes, blockedClusterNodes);
+            showAgentsModal(availableAgents, disconnectedAgents, savedCloudNodes, blockedClusterNodes);
             showToast('Could not reach CommServer for live cluster data', 'warning');
         }
     }
@@ -1514,6 +1683,27 @@ async function removeCloudConfig(cloudId, label) {
     }
 }
 
+async function reconnectClusterNode(nodeId, nodeName) {
+    showToast(`Reconnecting ${nodeName}…`, 'info');
+    try {
+        const res = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}/reconnect`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({})
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Reconnect failed');
+        showToast(
+            data.reconnected ? `Reconnected ${nodeName}` : (data.message || `Reconnect requested for ${nodeName}`),
+            data.reconnected ? 'success' : 'info'
+        );
+        await fetchAndShowAgents();
+    } catch (err) {
+        showToast(err.message || `Could not reconnect ${nodeName}`, 'error');
+        await fetchAndShowAgents(true);
+    }
+}
+
 async function unblockClusterNode(nodeId) {
     try {
         const res = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}/unblock`, { method: 'POST' });
@@ -1525,17 +1715,104 @@ async function unblockClusterNode(nodeId) {
     }
 }
 
-function showAgentsModal(agents, cloudNodes = [], blockedNodes = []) {
+function renderWorkerCard(agent, isOffline = false) {
+    const specs = agent.specs || {};
+    const cpu = specs.CPU || {};
+    const ram = specs.RAM || {};
+    const os = specs.OS || {};
+    const disk = (specs.Disk && specs.Disk.length > 0) ? specs.Disk[0] : {};
+    const gpus = specs.GPU || [];
+
+    const maxConcurrent = agent.maxConcurrent || 1;
+    let statusClass = 'idle';
+    let statusLabel = `IDLE 0/${maxConcurrent}`;
+    if (isOffline) {
+        statusClass = agent.status === 'offline' ? 'offline' : 'reconnecting';
+        const attempts = agent.retryAttempt ? ` #${agent.retryAttempt}` : '';
+        statusLabel = agent.status === 'offline' ? 'OFFLINE' : `RETRYING${attempts}`;
+    } else if ((agent.activeTasks || 0) > 0) {
+        statusClass = 'busy';
+        statusLabel = `BUSY ${agent.activeTasks}/${maxConcurrent}`;
+    }
+
+    const origin = agent.origin === 'cloud' ? 'cloud' : 'lan';
+    const originLabel = origin === 'cloud' ? 'CLOUD' : 'LAN';
+
+    const totalRamGb = ram.total ? (ram.total / (1024 ** 3)).toFixed(1) : 0;
+    const freeRamGb = ram.free ? (ram.free / (1024 ** 3)).toFixed(1) : 0;
+    const usedRamPct = ram.total > 0 ? Math.min(100, Math.max(0, Math.round(((ram.total - ram.free) / ram.total) * 100))) : 0;
+    const diskTotalGb = disk.total || disk.size ? Math.round((disk.total || disk.size) / (1024 ** 3)) : 0;
+    const diskFreeGb = disk.available != null ? Math.round(disk.available / (1024 ** 3)) : 0;
+    const diskUsedPct = diskTotalGb > 0 ? Math.min(100, Math.max(0, Math.round(((diskTotalGb - diskFreeGb) / diskTotalGb) * 100))) : 0;
+    const cpuLoad = cpu.loadPercent !== undefined ? Math.min(100, Math.max(0, Math.round(cpu.loadPercent))) : null;
+    const lastSeen = new Date(agent.lastSeen || Date.now()).toLocaleTimeString();
+
+    const cpuTitle = `${cpu.manufacturer || ''} ${cpu.brand || ''}`.trim() || (isOffline ? 'Reconnecting…' : 'Unknown CPU');
+    const gpuTitle = gpus.length > 0 ? `${gpus.length}x ${gpus.map(g => g.name).join(', ')}` : 'No GPU (CPU-Only)';
+    const gpuSub = isOffline && agent.lastError
+        ? agent.lastError
+        : (gpus.length > 0 && gpus[0].memoryFreeMB != null
+            ? `${gpus.reduce((s, g) => s + (g.memoryFreeMB || 0), 0)} / ${gpus.reduce((s, g) => s + (g.memoryTotalMB || 0), 0)} MB VRAM free`
+            : `${os.platform || 'Linux'} ${os.arch || ''} · ${os.hostname || 'Container'}`.trim());
+
+    const safeId = escapeHtml(agent.nodeId);
+    const safeName = escapeHtml(agent.nodeName || agent.nodeId);
+
+    return `
+        <div class="worker-card ${isOffline ? 'is-offline' : ''}">
+            <div class="worker-card-header">
+                <div class="worker-identity">
+                    <span class="worker-dot ${statusClass}"></span>
+                    <span class="worker-name">${safeName}</span>
+                    <span class="worker-origin-tag ${origin}">${originLabel}</span>
+                    ${gpus.length > 0 ? `<span class="worker-origin-tag gpu">${gpus.length} GPU</span>` : ''}
+                    <span class="worker-id">${safeId} &middot; ${escapeHtml(agent.ip || 'LAN')}</span>
+                    <span class="worker-status-tag ${statusClass}">${statusLabel}</span>
+                </div>
+                <div class="worker-actions">
+                    <span class="worker-ping">${isOffline ? 'Last' : 'Ping'} ${escapeHtml(lastSeen)}</span>
+                    ${isOffline ? '' : `<button type="button" class="worker-run-btn" onclick="runRemoteOnNode('${safeId}')">Run Active Cell</button>`}
+                    <button type="button" class="worker-reconnect-btn" onclick="reconnectClusterNode('${safeId}', '${safeName}')" title="Reconnect worker">Reconnect</button>
+                    <button type="button" class="worker-remove-btn" onclick="removeClusterNode('${safeId}', '${safeName}', false)" title="Evict device from cluster">Remove</button>
+                    <button type="button" class="worker-block-btn" onclick="removeClusterNode('${safeId}', '${safeName}', true)" title="Evict and block device from reconnecting">Block</button>
+                </div>
+            </div>
+            <div class="worker-spec-grid">
+                <div class="worker-spec">
+                    <div class="worker-spec-label">CPU</div>
+                    <div class="worker-spec-primary" title="${escapeHtml(cpuTitle)}">${escapeHtml(cpuTitle)}</div>
+                    <div class="worker-spec-secondary">${cpu.physicalCores || cpu.cores || '?'} vCPUs @ ${escapeHtml(cpu.speed || '?')}${cpuLoad !== null ? ` · ${cpuLoad}%` : ''}</div>
+                    ${cpuLoad !== null ? `<div class="meter-track"><div class="meter-fill" style="width:${cpuLoad}%"></div></div>` : ''}
+                </div>
+                <div class="worker-spec">
+                    <div class="worker-spec-label">RAM</div>
+                    <div class="worker-spec-primary">${totalRamGb ? `${freeRamGb} / ${totalRamGb} GB free` : 'Unknown'}</div>
+                    <div class="worker-spec-secondary">${usedRamPct}% used</div>
+                    ${totalRamGb ? `<div class="meter-track"><div class="meter-fill" style="width:${usedRamPct}%"></div></div>` : ''}
+                </div>
+                <div class="worker-spec">
+                    <div class="worker-spec-label">Storage</div>
+                    <div class="worker-spec-primary">${diskTotalGb ? `${diskFreeGb} / ${diskTotalGb} GB free` : 'Unknown'}</div>
+                    <div class="worker-spec-secondary">${escapeHtml(disk.mount || '/')} · ${diskUsedPct}% used</div>
+                    ${diskTotalGb ? `<div class="meter-track"><div class="meter-fill" style="width:${diskUsedPct}%"></div></div>` : ''}
+                </div>
+                <div class="worker-spec">
+                    <div class="worker-spec-label">GPU &amp; OS</div>
+                    <div class="worker-spec-primary" title="${escapeHtml(gpuTitle)}">${escapeHtml(gpuTitle)}</div>
+                    <div class="worker-spec-secondary">${escapeHtml(gpuSub)}</div>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+function showAgentsModal(agents, disconnected = [], cloudNodes = [], blockedNodes = []) {
     const existing = document.getElementById('agents-modal');
     if (existing) existing.remove();
 
     const totalCores = agents.reduce((sum, a) => sum + ((a.specs?.CPU?.physicalCores || a.specs?.CPU?.cores) || 0), 0);
     const totalGpus = agents.reduce((sum, a) => sum + ((a.specs?.GPU || []).length), 0);
     const totalFreeRamGb = (agents.reduce((sum, a) => sum + ((a.specs?.RAM?.free || 0) / (1024 ** 3)), 0)).toFixed(1);
-    const totalFreeDiskGb = Math.round(agents.reduce((sum, a) => {
-        const d = (a.specs?.Disk && a.specs.Disk.length > 0) ? a.specs.Disk[0] : null;
-        return sum + ((d?.available || 0) / (1024 ** 3));
-    }, 0));
 
     const modal = document.createElement('div');
     modal.id = 'agents-modal';
@@ -1545,7 +1822,7 @@ function showAgentsModal(agents, cloudNodes = [], blockedNodes = []) {
     });
 
     const pipCmd = 'pip install "git+https://github.com/sRiSh-JaNa-tech/ComputeFabric.git" && cf-cloud-worker run --mode server --listen-port 8765 --token computefabric-lan-secret';
-    const showCloudPanel = cloudPanelOpen || agents.length === 0;
+    const showCloudPanel = cloudPanelOpen || (agents.length === 0 && disconnected.length === 0);
     const cloudPanelHtml = `
         <div id="cloud-add-panel" class="cloud-add-panel ${showCloudPanel ? '' : 'hidden'}">
             <div class="cloud-panel-header">
@@ -1581,7 +1858,7 @@ function showAgentsModal(agents, cloudNodes = [], blockedNodes = []) {
 
     let bodyHtml = '';
 
-    if (agents.length === 0) {
+    if (agents.length === 0 && disconnected.length === 0) {
         bodyHtml = `
             <div class="modal-empty">
                 <p class="modal-empty-title">No worker nodes connected</p>
@@ -1590,102 +1867,13 @@ function showAgentsModal(agents, cloudNodes = [], blockedNodes = []) {
             </div>
         `;
     } else {
-        bodyHtml = agents.map((agent) => {
-            const specs = agent.specs || {};
-            const cpu = specs.CPU || {};
-            const ram = specs.RAM || {};
-            const os = specs.OS || {};
-            const disk = (specs.Disk && specs.Disk.length > 0) ? specs.Disk[0] : {};
-            const gpus = specs.GPU || [];
-
-            const isBusy = (agent.activeTasks || 0) > 0;
-            const maxConcurrent = agent.maxConcurrent || 1;
-            const statusClass = isBusy ? 'busy' : 'idle';
-            const statusLabel = isBusy
-                ? `BUSY ${agent.activeTasks}/${maxConcurrent}`
-                : `IDLE 0/${maxConcurrent}`;
-            const origin = agent.origin === 'cloud' ? 'cloud' : 'lan';
-            const originLabel = origin === 'cloud' ? 'CLOUD' : 'LAN';
-
-            const totalRamGb = ram.total ? (ram.total / (1024 ** 3)).toFixed(1) : 0;
-            const freeRamGb = ram.free ? (ram.free / (1024 ** 3)).toFixed(1) : 0;
-            const usedRamPct = ram.total > 0 ? Math.min(100, Math.max(0, Math.round(((ram.total - ram.free) / ram.total) * 100))) : 0;
-            const diskTotalGb = disk.total || disk.size ? Math.round((disk.total || disk.size) / (1024 ** 3)) : 0;
-            const diskFreeGb = disk.available != null ? Math.round(disk.available / (1024 ** 3)) : 0;
-            const diskUsedPct = diskTotalGb > 0 ? Math.min(100, Math.max(0, Math.round(((diskTotalGb - diskFreeGb) / diskTotalGb) * 100))) : 0;
-            const cpuLoad = cpu.loadPercent !== undefined ? Math.min(100, Math.max(0, Math.round(cpu.loadPercent))) : null;
-            const lastSeen = new Date(agent.lastSeen || Date.now()).toLocaleTimeString();
-
-            const cpuTitle = `${cpu.manufacturer || ''} ${cpu.brand || ''}`.trim() || 'Unknown CPU';
-            const gpuTitle = gpus.length > 0 ? `${gpus.length}x ${gpus.map(g => g.name).join(', ')}` : 'No GPU (CPU-Only)';
-            const gpuSub = gpus.length > 0 && gpus[0].memoryFreeMB != null
-                ? `${gpus.reduce((s, g) => s + (g.memoryFreeMB || 0), 0)} / ${gpus.reduce((s, g) => s + (g.memoryTotalMB || 0), 0)} MB VRAM free`
-                : `${os.platform || 'Linux'} ${os.arch || ''} · ${os.hostname || 'Container'}`.trim();
-
-            return `
-                <div class="worker-card">
-                    <div class="worker-card-header">
-                        <div class="worker-identity">
-                            <span class="worker-dot ${statusClass}"></span>
-                            <span class="worker-name">${escapeHtml(agent.nodeName || agent.nodeId)}</span>
-                            <span class="worker-origin-tag ${origin}">${originLabel}</span>
-                            ${gpus.length > 0 ? `<span class="worker-origin-tag gpu">${gpus.length} GPU</span>` : ''}
-                            <span class="worker-id">${escapeHtml(agent.nodeId)} &middot; ${escapeHtml(agent.ip || 'LAN')}</span>
-                            <span class="worker-status-tag ${statusClass}">${statusLabel}</span>
-                        </div>
-                        <div class="worker-actions">
-                            <span class="worker-ping">Ping ${escapeHtml(lastSeen)}</span>
-                            <button type="button" class="worker-run-btn" onclick="runRemoteOnNode('${escapeHtml(agent.nodeId)}')">Run Active Cell</button>
-                            <button type="button" class="worker-remove-btn" onclick="removeClusterNode('${escapeHtml(agent.nodeId)}', '${escapeHtml(agent.nodeName || agent.nodeId)}', false)" title="Evict device from cluster">Remove</button>
-                            <button type="button" class="worker-block-btn" onclick="removeClusterNode('${escapeHtml(agent.nodeId)}', '${escapeHtml(agent.nodeName || agent.nodeId)}', true)" title="Evict and block device from reconnecting">Block</button>
-                        </div>
-                    </div>
-                    <div class="worker-spec-grid">
-                        <div class="worker-spec">
-                            <div class="worker-spec-label">CPU</div>
-                            <div class="worker-spec-primary" title="${escapeHtml(cpuTitle)}">${escapeHtml(cpuTitle)}</div>
-                            <div class="worker-spec-secondary">${cpu.physicalCores || cpu.cores || '?'} vCPUs @ ${escapeHtml(cpu.speed || '?')}${cpuLoad !== null ? ` · ${cpuLoad}%` : ''}</div>
-                            ${cpuLoad !== null ? `<div class="meter-track"><div class="meter-fill" style="width:${cpuLoad}%"></div></div>` : ''}
-                        </div>
-                        <div class="worker-spec">
-                            <div class="worker-spec-label">RAM</div>
-                            <div class="worker-spec-primary">${totalRamGb ? `${freeRamGb} / ${totalRamGb} GB free` : 'Unknown'}</div>
-                            <div class="worker-spec-secondary">${usedRamPct}% used</div>
-                            ${totalRamGb ? `<div class="meter-track"><div class="meter-fill" style="width:${usedRamPct}%"></div></div>` : ''}
-                        </div>
-                        <div class="worker-spec">
-                            <div class="worker-spec-label">Storage</div>
-                            <div class="worker-spec-primary">${diskTotalGb ? `${diskFreeGb} / ${diskTotalGb} GB free` : 'Unknown'}</div>
-                            <div class="worker-spec-secondary">${escapeHtml(disk.mount || '/')} · ${diskUsedPct}% used</div>
-                            ${diskTotalGb ? `<div class="meter-track"><div class="meter-fill" style="width:${diskUsedPct}%"></div></div>` : ''}
-                        </div>
-                        <div class="worker-spec">
-                            <div class="worker-spec-label">GPU &amp; OS</div>
-                            <div class="worker-spec-primary" title="${escapeHtml(gpuTitle)}">${escapeHtml(gpuTitle)}</div>
-                            <div class="worker-spec-secondary">${escapeHtml(gpuSub)}</div>
-                        </div>
-                    </div>
-                </div>
-            `;
-        }).join('');
+        bodyHtml = [
+            ...agents.map(a => renderWorkerCard(a, false)),
+            ...disconnected.map(d => renderWorkerCard(d, true))
+        ].join('');
     }
 
-    const pendingCloud = (cloudNodes || []).filter(c => c.status !== 'connected');
     let extraSectionsHtml = '';
-    if (pendingCloud.length > 0) {
-        extraSectionsHtml += `
-            <div class="cluster-sublist">
-                <div class="cluster-sublist-title">Saved Cloud Endpoints (Disconnected / Connecting)</div>
-                ${pendingCloud.map(c => `
-                    <div class="cluster-sublist-row">
-                        <span><strong>${escapeHtml(c.label)}</strong> · <code>${escapeHtml(c.wsUrl)}</code> · ${escapeHtml(c.status)}${c.lastError ? ` (${escapeHtml(c.lastError)})` : ''}</span>
-                        <button type="button" class="worker-remove-btn" onclick="removeCloudConfig('${escapeHtml(c.id)}', '${escapeHtml(c.label)}')">Remove</button>
-                    </div>
-                `).join('')}
-            </div>
-        `;
-    }
-
     if ((blockedNodes || []).length > 0) {
         extraSectionsHtml += `
             <div class="cluster-sublist">
@@ -1705,7 +1893,7 @@ function showAgentsModal(agents, cloudNodes = [], blockedNodes = []) {
             <div class="modal-header">
                 <div class="modal-title-group">
                     <h2 class="modal-title">Cluster Workers</h2>
-                    <span class="modal-subtitle">${agents.length} online${totalGpus > 0 ? ` · ${totalGpus} GPU${totalGpus > 1 ? 's' : ''}` : ''}</span>
+                    <span class="modal-subtitle">${agents.length} online${disconnected.length > 0 ? ` · ${disconnected.length} reconnecting` : ''}${totalGpus > 0 ? ` · ${totalGpus} GPU${totalGpus > 1 ? 's' : ''}` : ''}</span>
                 </div>
                 <div class="modal-header-actions">
                     <button type="button" class="worker-run-btn" onclick="toggleCloudAddPanel()">+ Add Cloud Server</button>
@@ -1849,6 +2037,7 @@ function loadBuffer() {
         state.cells.forEach(c => addCell(-1, c.type, c.content, c));
         cellCounter = state.cellCounter || cellCounter;
         execCounter = state.execCounter || execCounter;
+        if (cells.length > 0) setActiveCell(cells[0].id, false);
         return true;
     } catch {
         return false;
@@ -2325,6 +2514,7 @@ async function processNotebookFile(file) {
                             content: source,
                             executionCount,
                             lastAgent,
+                            targetNodeName: c.metadata?.computefabric_config?.worker?.nodeName || null,
                             lastResult: null
                         };
 
@@ -2351,6 +2541,9 @@ async function processNotebookFile(file) {
                 }
 
                 if (cells.length === 0) addCell();
+                if (cells.length > 0) setActiveCell(cells[0].id, false);
+                const scrollArea = document.getElementById('main-scroll-area');
+                if (scrollArea) scrollArea.scrollTop = 0;
 
                 updateNotebookTitle(file.name);
                 markSaved();

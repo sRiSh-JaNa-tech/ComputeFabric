@@ -63,11 +63,28 @@ interface PendingTask {
   timer: NodeJS.Timeout;
 }
 
+interface OfflineWorkerNode {
+  nodeId: string;
+  nodeName: string;
+  origin: 'lan' | 'cloud';
+  cloudId?: string;
+  ip: string;
+  maxConcurrent: number;
+  specs: any;
+  lastSeen: number;
+  disconnectedAt: number;
+  status: 'reconnecting' | 'offline';
+  retryAttempt: number;
+  lastError?: string | null;
+}
+
 const nodes: Record<string, WorkerNode> = {};
+const offlineNodes: Record<string, OfflineWorkerNode> = {};
 const browsers = new Set<WebSocket>();
 const globalImports = new Set<string>(store.getImports());
 const pendingTasks = new Map<string, PendingTask>();
 const cloudReconnectTimers = new Map<string, NodeJS.Timeout>();
+const cloudRetryCounts = new Map<string, number>();
 const activeCloudSockets = new Map<string, WebSocket>();
 
 function authMiddleware(req: Request, res: Response, next: NextFunction) {
@@ -233,7 +250,7 @@ app.get('/available', authMiddleware, async (_req: Request, res: Response) => {
   try {
     const workers = getWorkerNodes();
     if (workers.length === 0) {
-      res.json({ status: 'success', agents: [] });
+      res.json({ status: 'success', agents: [], disconnected: buildOfflineWorkersSnapshot() });
       return;
     }
 
@@ -283,12 +300,47 @@ app.get('/available', authMiddleware, async (_req: Request, res: Response) => {
       specs: node.liveSpecsResult || node.specs || null,
     }));
 
-    res.json({ status: 'success', agents: availableNodes });
+    res.json({
+      status: 'success',
+      agents: availableNodes,
+      disconnected: buildOfflineWorkersSnapshot(),
+    });
   } catch (err) {
     console.error('/available error:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
 });
+
+function buildOfflineWorkersSnapshot(): OfflineWorkerNode[] {
+  const list = Object.values(offlineNodes).map((o) => ({ ...o }));
+  const coveredCloudIds = new Set(
+    [...Object.values(nodes).map((n) => n.cloudId), ...list.map((o) => o.cloudId)].filter(Boolean)
+  );
+  for (const c of store.getCloudNodes()) {
+    if (coveredCloudIds.has(c.id)) continue;
+    let host = c.wsUrl;
+    try {
+      host = new URL(c.wsUrl).hostname;
+    } catch {
+      // keep raw
+    }
+    list.push({
+      nodeId: c.nodeId || c.id,
+      nodeName: c.label,
+      origin: 'cloud',
+      cloudId: c.id,
+      ip: host,
+      maxConcurrent: 1,
+      specs: null,
+      lastSeen: c.createdAt,
+      disconnectedAt: c.createdAt,
+      status: c.status === 'error' ? 'offline' : 'reconnecting',
+      retryAttempt: cloudRetryCounts.get(c.id) || 0,
+      lastError: c.lastError,
+    });
+  }
+  return list;
+}
 
 function buildAvailableWorkersSnapshot() {
   return getWorkerNodes().map((node) => ({
@@ -774,22 +826,38 @@ function evictAndRemoveNode(
   options: { block?: boolean; reason?: string; removeCloudConfig?: boolean } = {}
 ): { found: boolean; nodeName?: string; origin?: string } {
   const node = nodes[nodeId];
+  const offline = offlineNodes[nodeId];
+  const matchedCloud = store.getCloudNodes().find((c) => c.nodeId === nodeId || c.id === nodeId);
   const reason = options.reason || 'Removed from cluster by Head';
 
   if (options.block) {
-    store.blockNode(nodeId, node?.nodeName || nodeId, reason);
+    store.blockNode(nodeId, node?.nodeName || offline?.nodeName || matchedCloud?.label || nodeId, reason);
   }
 
-  if (!node) {
+  if (!node && !offline && !matchedCloud) {
     return { found: false };
   }
 
-  const { nodeName, origin, cloudId, ws } = node;
-  rejectActiveTasksForNode(nodeId, 'NODE_REMOVED');
+  const nodeName = node?.nodeName || offline?.nodeName || matchedCloud?.label || nodeId;
+  const origin = node?.origin || offline?.origin || (matchedCloud ? 'cloud' : 'lan');
+  const cloudId = node?.cloudId || offline?.cloudId || matchedCloud?.id;
+
+  if (node) {
+    rejectActiveTasksForNode(nodeId, 'NODE_REMOVED');
+  }
 
   if (cloudId) {
     clearCloudReconnect(cloudId);
+    cloudRetryCounts.delete(cloudId);
+    const sock = activeCloudSockets.get(cloudId);
     activeCloudSockets.delete(cloudId);
+    if (sock && sock !== node?.ws) {
+      try {
+        sock.close(4003, reason);
+      } catch {
+        sock.terminate();
+      }
+    }
     if (options.removeCloudConfig !== false) {
       store.deleteCloudNode(cloudId);
     } else {
@@ -798,16 +866,24 @@ function evictAndRemoveNode(
   }
 
   delete nodes[nodeId];
-
-  try {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'evict', reason }));
-      ws.close(4003, reason);
-    } else {
-      ws.terminate();
+  delete offlineNodes[nodeId];
+  for (const key of Object.keys(offlineNodes)) {
+    if (cloudId && offlineNodes[key]?.cloudId === cloudId) {
+      delete offlineNodes[key];
     }
-  } catch {
-    // ignore socket teardown errors
+  }
+
+  if (node?.ws) {
+    try {
+      if (node.ws.readyState === WebSocket.OPEN) {
+        node.ws.send(JSON.stringify({ type: 'evict', reason }));
+        node.ws.close(4003, reason);
+      } else {
+        node.ws.terminate();
+      }
+    } catch {
+      // ignore socket teardown errors
+    }
   }
 
   broadcastToBrowsers({ type: 'cluster_updated', reason: 'node_removed', nodeId, nodeName });
@@ -825,17 +901,33 @@ function normalizeWsUrl(rawUrl: string): string {
   return trimmed;
 }
 
-function scheduleCloudReconnect(cloudId: string, delayMs = 5000) {
+function scheduleCloudReconnect(cloudId: string, delayMs?: number) {
   clearCloudReconnect(cloudId);
   const record = store.getCloudNode(cloudId);
   if (!record) return;
+
+  const attempt = (cloudRetryCounts.get(cloudId) || 0) + 1;
+  cloudRetryCounts.set(cloudId, attempt);
+  const effectiveDelay =
+    typeof delayMs === 'number'
+      ? delayMs
+      : Math.min(30000, 2000 * Math.pow(2, Math.min(4, attempt - 1)));
+
+  for (const off of Object.values(offlineNodes)) {
+    if (off.cloudId === cloudId) {
+      off.status = 'reconnecting';
+      off.retryAttempt = attempt;
+    }
+  }
+
   const timer = setTimeout(() => {
     cloudReconnectTimers.delete(cloudId);
     const latest = store.getCloudNode(cloudId);
     if (latest) {
+      console.log(`Auto-reconnecting cloud worker [${latest.label}] (attempt #${attempt})...`);
       connectCloudNode(latest);
     }
-  }, delayMs);
+  }, effectiveDelay);
   cloudReconnectTimers.set(cloudId, timer);
 }
 
@@ -878,6 +970,11 @@ function connectCloudNode(record: {
     const msg = String(err?.message || err);
     console.warn(`Cloud worker [${record.label}] WS error: ${msg}`);
     store.updateCloudNodeState(record.id, { status: 'error', lastError: msg });
+    for (const off of Object.values(offlineNodes)) {
+      if (off.cloudId === record.id) {
+        off.lastError = msg;
+      }
+    }
   });
 
   return ws;
@@ -1073,6 +1170,105 @@ app.get('/nodes/blocked', authMiddleware, (_req: Request, res: Response) => {
   }
 });
 
+app.post('/nodes/:nodeId/reconnect', authMiddleware, async (req: Request<{ nodeId: string }>, res: Response) => {
+  try {
+    const { nodeId } = req.params;
+    const liveNode = nodes[nodeId];
+    const offline = offlineNodes[nodeId];
+    const cloudRecord =
+      (liveNode?.cloudId && store.getCloudNode(liveNode.cloudId)) ||
+      (offline?.cloudId && store.getCloudNode(offline.cloudId)) ||
+      store.getCloudNodes().find((c) => c.nodeId === nodeId || c.id === nodeId) ||
+      null;
+
+    if (cloudRecord) {
+      clearCloudReconnect(cloudRecord.id);
+      cloudRetryCounts.set(cloudRecord.id, 0);
+      const oldSock = activeCloudSockets.get(cloudRecord.id) || liveNode?.ws;
+      if (oldSock) {
+        activeCloudSockets.delete(cloudRecord.id);
+        if (liveNode) {
+          rejectActiveTasksForNode(nodeId, 'NODE_RECONNECTING');
+          delete nodes[nodeId];
+        }
+        try {
+          oldSock.terminate();
+        } catch {
+          // ignore
+        }
+      }
+
+      connectCloudNode(cloudRecord);
+      const deadline = Date.now() + 3500;
+      while (Date.now() < deadline) {
+        const reconnected = Object.values(nodes).find(
+          (n) => n.cloudId === cloudRecord.id && n.ws.readyState === WebSocket.OPEN
+        );
+        if (reconnected) {
+          res.json({
+            status: 'success',
+            reconnected: true,
+            nodeId: reconnected.nodeId,
+            nodeName: reconnected.nodeName,
+          });
+          return;
+        }
+        const saved = store.getCloudNode(cloudRecord.id);
+        if (saved && saved.status === 'error') {
+          res.status(502).json({
+            status: 'error',
+            error: saved.lastError || 'Reconnect failed',
+            reconnected: false,
+          });
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+
+      res.status(202).json({
+        status: 'pending',
+        reconnected: false,
+        message: 'Reconnect initiated; waiting for cloud worker handshake.',
+      });
+      return;
+    }
+
+    if (liveNode) {
+      const sent = sendToNode(nodeId, {
+        type: 'reconnect',
+        taskId: 'reconnect-' + Date.now(),
+        payload: { reason: 'Manual reconnect requested from Head' } as any,
+      });
+      res.json({
+        status: 'success',
+        reconnected: sent,
+        nodeId,
+        nodeName: liveNode.nodeName,
+        message: 'Reconnect signal sent to LAN worker.',
+      });
+      return;
+    }
+
+    if (offline) {
+      offline.status = 'reconnecting';
+      offline.retryAttempt += 1;
+      broadcastToBrowsers({ type: 'cluster_updated', reason: 'reconnect_requested', nodeId });
+      res.status(202).json({
+        status: 'pending',
+        reconnected: false,
+        nodeId,
+        message: 'Listening for LAN worker to reconnect.',
+      });
+      return;
+    }
+
+    res.status(404).json({ error: `Node not found: ${nodeId}` });
+  } catch (err) {
+    console.error('/nodes/:nodeId/reconnect error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 app.post('/nodes/:nodeId/unblock', authMiddleware, (req: Request<{ nodeId: string }>, res: Response) => {
   try {
     const { nodeId } = req.params;
@@ -1129,11 +1325,23 @@ function attachSocketHandlers(
 
         const nodeOrigin: 'lan' | 'cloud' =
           origin === 'cloud' || data.origin === 'cloud' ? 'cloud' : 'lan';
+        const resolvedName = data.nodeName || opts.defaultLabel || data.nodeId;
+
+        delete offlineNodes[data.nodeId];
+        for (const key of Object.keys(offlineNodes)) {
+          const entry = offlineNodes[key];
+          if (
+            (opts.cloudId && entry?.cloudId === opts.cloudId) ||
+            (nodeOrigin === 'lan' && entry?.origin === 'lan' && entry?.nodeName === resolvedName)
+          ) {
+            delete offlineNodes[key];
+          }
+        }
 
         nodes[data.nodeId] = {
           ws,
           nodeId: data.nodeId,
-          nodeName: data.nodeName || opts.defaultLabel || data.nodeId,
+          nodeName: resolvedName,
           role,
           origin: nodeOrigin,
           cloudId: opts.cloudId,
@@ -1145,6 +1353,7 @@ function attachSocketHandlers(
         };
 
         if (opts.cloudId) {
+          cloudRetryCounts.delete(opts.cloudId);
           store.updateCloudNodeState(opts.cloudId, {
             nodeId: data.nodeId,
             status: 'connected',
@@ -1310,26 +1519,49 @@ function attachSocketHandlers(
   ws.on('close', () => {
     browsers.delete(ws);
 
+    let closedCloudId = opts.cloudId;
     if (opts.cloudId) {
       if (activeCloudSockets.get(opts.cloudId) === ws) {
         activeCloudSockets.delete(opts.cloudId);
       }
       if (store.getCloudNode(opts.cloudId)) {
         store.updateCloudNodeState(opts.cloudId, { status: 'disconnected' });
-        scheduleCloudReconnect(opts.cloudId, 5000);
+      } else {
+        closedCloudId = undefined;
       }
     }
 
     for (const id in nodes) {
       if (nodes[id]?.ws === ws) {
-        const wasWorker = nodes[id]?.role === 'worker';
+        const dropped = nodes[id]!;
+        const wasWorker = dropped.role === 'worker';
         rejectActiveTasksForNode(id, 'NODE_DISCONNECTED');
         delete nodes[id];
-        console.log('Removed node:', id);
+        console.log('Node disconnected unexpectedly:', id);
         if (wasWorker) {
+          const isCloud = dropped.origin === 'cloud' && Boolean(closedCloudId);
+          offlineNodes[id] = {
+            nodeId: id,
+            nodeName: dropped.nodeName,
+            origin: dropped.origin,
+            cloudId: closedCloudId,
+            ip: dropped.ip,
+            maxConcurrent: dropped.maxConcurrent,
+            specs: dropped.liveSpecsResult || dropped.specs || null,
+            lastSeen: dropped.lastSeen,
+            disconnectedAt: Date.now(),
+            status: isCloud ? 'reconnecting' : 'offline',
+            retryAttempt: isCloud ? (cloudRetryCounts.get(closedCloudId!) || 0) : 0,
+            lastError: closedCloudId ? store.getCloudNode(closedCloudId)?.lastError || null : null,
+          };
           broadcastToBrowsers({ type: 'cluster_updated', reason: 'node_disconnected', nodeId: id });
         }
       }
+    }
+
+    if (closedCloudId && store.getCloudNode(closedCloudId)) {
+      scheduleCloudReconnect(closedCloudId);
+      broadcastToBrowsers({ type: 'cluster_updated', reason: 'cloud_reconnecting', cloudId: closedCloudId });
     }
   });
 }

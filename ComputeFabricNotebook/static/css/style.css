@@ -628,6 +628,80 @@ button {
     font-variant-numeric: tabular-nums;
 }
 
+.toolbar-parallel-cluster {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.run-timer-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 25px;
+    padding: 0 9px;
+    margin-right: 4px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background-color: var(--bg-surface);
+    color: var(--text-secondary);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    opacity: 1;
+    transition: opacity 0.35s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.run-timer-chip.fading {
+    opacity: 0;
+}
+
+.run-timer-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background-color: var(--text-muted);
+    flex-shrink: 0;
+}
+
+.run-timer-chip.running {
+    border-color: rgba(245, 158, 11, 0.35);
+    background-color: var(--warn-dim);
+    color: var(--warn);
+}
+
+.run-timer-chip.running .run-timer-dot {
+    background-color: var(--warn);
+    animation: pulse-dot 1s ease-in-out infinite;
+}
+
+.run-timer-chip.done {
+    border-color: rgba(52, 211, 153, 0.32);
+    background-color: var(--run-dim);
+    color: var(--run);
+}
+
+.run-timer-chip.done .run-timer-dot {
+    background-color: var(--run);
+}
+
+.run-timer-chip.error {
+    border-color: var(--danger-border);
+    background-color: var(--danger-dim);
+    color: var(--danger);
+}
+
+.run-timer-chip.error .run-timer-dot {
+    background-color: var(--danger);
+}
+
+@keyframes pulse-dot {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.8); }
+}
+
 .selection-clear-btn {
     width: 16px;
     height: 16px;
@@ -943,23 +1017,30 @@ button {
     letter-spacing: 0.04em;
     text-transform: uppercase;
     color: var(--text-muted);
-    padding: 1px 5px;
+    padding: 1px 6px;
     border-radius: 3px;
     background-color: var(--bg-canvas);
     border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
 }
 
 .cell-controls {
     display: flex;
     align-items: center;
     gap: 1px;
+    max-width: 0;
+    overflow: hidden;
     opacity: 0;
-    transition: opacity 0.12s;
+    pointer-events: none;
+    transition: max-width 0.14s ease, opacity 0.12s ease;
 }
 
 .cell-container:hover .cell-controls,
-.cell-container.active .cell-controls {
+.cell-container.active .cell-controls,
+.cell-header-right:focus-within .cell-controls {
+    max-width: 120px;
     opacity: 1;
+    pointer-events: auto;
 }
 
 .cell-ctrl-btn {
@@ -1485,7 +1566,7 @@ button {
 .modal-dialog {
     width: 100%;
     max-width: 900px;
-    max-height: 84vh;
+    max-height: 86vh;
     background-color: var(--bg-chrome);
     border-radius: 8px;
     box-shadow: var(--shadow-modal);
@@ -1507,6 +1588,7 @@ button {
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+    flex-shrink: 0;
 }
 
 .modal-title-group {
@@ -1534,6 +1616,7 @@ button {
     grid-template-columns: repeat(4, minmax(0, 1fr));
     border-bottom: 1px solid var(--border);
     background-color: var(--bg-canvas);
+    flex-shrink: 0;
 }
 
 .stat-cell {
@@ -1565,7 +1648,9 @@ button {
 .modal-body {
     padding: 16px 18px;
     overflow-y: auto;
-    flex: 1;
+    overscroll-behavior: contain;
+    min-height: 0;
+    flex: 1 1 auto;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -1575,6 +1660,7 @@ button {
     padding: 36px 20px;
     text-align: center;
     color: var(--text-secondary);
+    flex-shrink: 0;
 }
 
 .modal-empty-title {
@@ -1608,6 +1694,12 @@ button {
     border: 1px solid var(--border);
     border-radius: 6px;
     overflow: hidden;
+    flex-shrink: 0;
+}
+
+.worker-card.is-offline {
+    border-color: rgba(245, 158, 11, 0.35);
+    opacity: 0.92;
 }
 
 .worker-card-header {
@@ -1636,6 +1728,8 @@ button {
 
 .worker-dot.idle { background-color: var(--run); }
 .worker-dot.busy { background-color: var(--warn); }
+.worker-dot.reconnecting { background-color: var(--warn); }
+.worker-dot.offline { background-color: var(--danger); }
 
 .worker-name {
     font-family: 'JetBrains Mono', monospace;
@@ -1669,6 +1763,18 @@ button {
     color: var(--warn);
     background-color: var(--warn-dim);
     border-color: rgba(245, 158, 11, 0.28);
+}
+
+.worker-status-tag.reconnecting {
+    color: var(--warn);
+    background-color: var(--warn-dim);
+    border-color: rgba(245, 158, 11, 0.28);
+}
+
+.worker-status-tag.offline {
+    color: var(--danger);
+    background-color: var(--danger-dim);
+    border-color: var(--danger-border);
 }
 
 .worker-actions {
@@ -1735,6 +1841,7 @@ button {
 }
 
 .worker-secondary-btn,
+.worker-reconnect-btn,
 .worker-remove-btn,
 .worker-block-btn {
     height: 25px;
@@ -1746,6 +1853,12 @@ button {
     background-color: var(--bg-canvas);
     color: var(--text-secondary);
     transition: background-color 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.worker-reconnect-btn:hover {
+    background-color: var(--run-dim);
+    border-color: rgba(52, 211, 153, 0.3);
+    color: var(--run);
 }
 
 .worker-secondary-btn:hover {
@@ -1768,6 +1881,7 @@ button {
     display: flex;
     flex-direction: column;
     gap: 10px;
+    flex-shrink: 0;
 }
 
 .cloud-panel-header {
@@ -1866,6 +1980,7 @@ button {
     display: flex;
     flex-direction: column;
     gap: 6px;
+    flex-shrink: 0;
 }
 
 .cluster-sublist-title {
