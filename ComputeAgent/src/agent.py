@@ -483,6 +483,12 @@ gpu_rr_counter = 0
 
 
 def _create_process_pool():
+    # Ensure spawned child processes can import sibling worker modules in both Docker and pip installs
+    src_dir = os.path.dirname(os.path.abspath(__file__))
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    parts = [p for p in existing_pp.split(os.pathsep) if p]
+    if src_dir not in parts:
+        os.environ["PYTHONPATH"] = os.pathsep.join([src_dir] + parts) if parts else src_dir
     return concurrent.futures.ProcessPoolExecutor(
         max_workers=MAX_CONCURRENT_TASKS,
         mp_context=multiprocessing.get_context("spawn"),

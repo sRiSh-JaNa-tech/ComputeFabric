@@ -26,6 +26,8 @@ def _check_health(port: int, timeout: float = 3.0) -> dict | None:
 
 
 def _build_worker_cmd() -> list[str]:
+    if __package__:
+        return [sys.executable, "-m", f"{__package__}.agent"]
     agent_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent.py")
     return [sys.executable, agent_path]
 
