@@ -1,0 +1,14 @@
+# Optional Compose override for NVIDIA GPU hosts using the SAME unified computefabric-worker:latest image:
+#   LAN GPU PC:    docker compose -f docker-compose.worker.yml -f docker-compose.gpu.yml up -d
+#   Cloud GPU VM:  docker compose -f docker-compose.worker.yml -f docker-compose.cloud.yml -f docker-compose.gpu.yml up -d
+services:
+  worker:
+    environment:
+      CF_GPU_PER_TASK: "${CF_GPU_PER_TASK:-1}"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

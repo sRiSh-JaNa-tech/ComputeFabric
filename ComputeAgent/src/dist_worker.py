@@ -6,8 +6,13 @@ import traceback
 import cloudpickle
 
 
-def run_distributed_callable(mode, fn_b64, args_b64, kwargs_b64, items_b64):
+def run_distributed_callable(mode, fn_b64, args_b64, kwargs_b64, items_b64, gpu_id=None):
     """Execute a cloudpickled callable or map chunk in an isolated worker process."""
+    import os
+
+    if gpu_id is not None:
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
     result_b64 = None

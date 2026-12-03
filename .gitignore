@@ -26,6 +26,7 @@ __pycache__/
 *$py.class
 *.so
 .Python
+*.egg-info/
 .ipynb_checkpoints/
 
 # Environment Variables
@@ -48,3 +49,6 @@ data/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local Docs
+architecture.md

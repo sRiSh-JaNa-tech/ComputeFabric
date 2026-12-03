@@ -344,7 +344,7 @@ function addCell(index = -1, type = 'code', content = '', restoreState = null) {
         const sel = document.getElementById(`agent-select-${id}`);
         if (sel) {
             let resolvedAgent = initialAgent;
-            if (initialAgent !== 'current' && initialAgent !== 'auto') {
+            if (initialAgent !== 'current' && initialAgent !== 'auto' && initialAgent !== 'auto-gpu') {
                 const exact = availableAgents.find(a => a.nodeId === initialAgent);
                 if (!exact) {
                     const desiredName = restoreState?.targetNodeName || initialAgent.replace(/-[a-z0-9]{6}$/, '');
@@ -354,6 +354,7 @@ function addCell(index = -1, type = 'code', content = '', restoreState = null) {
             }
             const agentAvailable = resolvedAgent === 'current' ||
                 resolvedAgent === 'auto' ||
+                (resolvedAgent === 'auto-gpu' && availableAgents.some(a => (a.specs?.GPU || []).length > 0)) ||
                 availableAgents.some(a => a.nodeId === resolvedAgent);
             if (agentAvailable) {
                 sel.value = resolvedAgent;
@@ -602,6 +603,12 @@ async function connectCommServer() {
                 appendLiveOutput(data.taskId, data.data, data.stream);
             } else if (data.type === 'task_progress') {
                 renderDistributedProgress(data);
+            } else if (data.type === 'cluster_updated') {
+                pollAgents().then(() => {
+                    if (document.getElementById('agents-modal')) {
+                        fetchAndShowAgents(true);
+                    }
+                });
             }
         } catch (e) {
             console.error('Error parsing WS message:', e);
@@ -898,9 +905,12 @@ async function runAllBelow() {
 }
 
 async function runSelectedParallel() {
-    const targetIds = selectedCells.size > 0
-        ? cells.filter(c => selectedCells.has(c.id)).map(c => c.id)
-        : (activeCellId ? [activeCellId] : []);
+    if (selectedCells.size === 0) {
+        showToast('Select one or more code cells using the left gutter first', 'warning');
+        return;
+    }
+
+    const targetIds = cells.filter(c => selectedCells.has(c.id)).map(c => c.id);
 
     const codeCells = targetIds
         .map(id => cells.find(c => c.id === id))
@@ -1005,6 +1015,7 @@ function changeActiveCellType(type) {
 
     syncCellTypeToolbar(type);
     cell.editor.refresh();
+    updateStatusUI();
     logAction(`Cell type changed to ${type}`);
     saveBuffer();
 }
@@ -1234,15 +1245,25 @@ function updateStatusUI() {
     const badge = document.getElementById('selection-badge');
     const badgeText = document.getElementById('selection-count-text');
     const parallelBtn = document.getElementById('parallel-run-btn');
+    const menuParallelBtn = document.getElementById('menu-parallel-run-btn');
     const statusSel = document.getElementById('status-selection-hint');
 
     const selCount = selectedCells.size;
+    const selectedCodeCount = cells.filter(c => selectedCells.has(c.id) && c.type === 'code').length;
+    const canDistribute = selCount > 0 && selectedCodeCount > 0;
+
     if (badge && badgeText) {
         badge.classList.toggle('hidden', selCount === 0);
         badgeText.textContent = `${selCount} selected`;
     }
     if (parallelBtn) {
-        parallelBtn.classList.toggle('has-selection', selCount > 0);
+        parallelBtn.disabled = !canDistribute;
+        parallelBtn.setAttribute('aria-disabled', String(!canDistribute));
+        parallelBtn.classList.toggle('has-selection', canDistribute);
+    }
+    if (menuParallelBtn) {
+        menuParallelBtn.disabled = !canDistribute;
+        menuParallelBtn.setAttribute('aria-disabled', String(!canDistribute));
     }
     if (statusSel) {
         if (selCount > 0) {
@@ -1329,35 +1350,192 @@ function setupKeyboardShortcuts() {
 
 // 7. Cluster Workers Inspector Modal
 
-async function fetchAndShowAgents() {
+let savedCloudNodes = [];
+let blockedClusterNodes = [];
+let cloudPanelOpen = false;
+
+async function fetchAndShowAgents(silent = false) {
     try {
-        const response = await fetch('/api/available');
-        if (!response.ok) throw new Error('Failed to fetch');
-        const json = await response.json();
+        const [availRes, cloudRes, blockedRes] = await Promise.all([
+            fetch('/api/available'),
+            fetch('/api/cloud-nodes').catch(() => null),
+            fetch('/api/nodes/blocked').catch(() => null)
+        ]);
+        if (!availRes.ok) throw new Error('Failed to fetch');
+        const json = await availRes.json();
 
         const agents = (json.agents || []).filter(a => a.nodeId !== 'notebook-engine');
         availableAgents = agents;
+
+        if (cloudRes && cloudRes.ok) {
+            const cJson = await cloudRes.json();
+            savedCloudNodes = cJson.cloudNodes || [];
+        }
+        if (blockedRes && blockedRes.ok) {
+            const bJson = await blockedRes.json();
+            blockedClusterNodes = bJson.blocked || [];
+        }
+
         updateClusterBadge();
         updateAllAgentDropdowns();
-        showAgentsModal(agents);
+        showAgentsModal(agents, savedCloudNodes, blockedClusterNodes);
     } catch (err) {
         console.error(err);
-        showAgentsModal(availableAgents);
-        showToast('Could not reach CommServer for live cluster data', 'warning');
+        if (!silent) {
+            showAgentsModal(availableAgents, savedCloudNodes, blockedClusterNodes);
+            showToast('Could not reach CommServer for live cluster data', 'warning');
+        }
     }
 }
 
-function showAgentsModal(agents) {
+function toggleCloudAddPanel() {
+    cloudPanelOpen = !cloudPanelOpen;
+    const panel = document.getElementById('cloud-add-panel');
+    if (panel) panel.classList.toggle('hidden', !cloudPanelOpen);
+}
+
+function toggleCloudBulkMode(isBulk) {
+    const singleEl = document.getElementById('cloud-single-fields');
+    const bulkEl = document.getElementById('cloud-bulk-fields');
+    if (singleEl) singleEl.classList.toggle('hidden', isBulk);
+    if (bulkEl) bulkEl.classList.toggle('hidden', !isBulk);
+}
+
+async function copyCloudCommand(text) {
+    try {
+        await navigator.clipboard.writeText(text);
+        showToast('Cloud command copied', 'success');
+    } catch {
+        showToast('Copy failed — select text manually', 'warning');
+    }
+}
+
+async function submitCloudServerForm(event) {
+    event.preventDefault();
+    const isBulk = document.getElementById('cloud-bulk-toggle')?.checked;
+    const token = document.getElementById('cloud-token-input')?.value?.trim() || '';
+    const submitBtn = document.getElementById('cloud-connect-btn');
+    if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Connecting…';
+    }
+
+    try {
+        if (isBulk) {
+            const raw = document.getElementById('cloud-bulk-urls')?.value || '';
+            const urls = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+            const labelPrefix = document.getElementById('cloud-bulk-prefix')?.value?.trim() || 'gpu-node';
+            if (urls.length === 0) {
+                showToast('Enter at least one WebSocket URL', 'warning');
+                return;
+            }
+            const res = await fetch('/api/cloud-nodes/batch', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ urls, token, labelPrefix })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Bulk connect failed');
+            const connectedCount = (data.results || []).filter(r => r.cloudNode?.connected).length;
+            showToast(`Cloud cluster: ${connectedCount}/${urls.length} connected`, connectedCount > 0 ? 'success' : 'warning');
+        } else {
+            const label = document.getElementById('cloud-label-input')?.value?.trim() || '';
+            const wsUrl = document.getElementById('cloud-url-input')?.value?.trim() || '';
+            if (!wsUrl) {
+                showToast('Cloud WebSocket URL is required', 'warning');
+                return;
+            }
+            const res = await fetch('/api/cloud-nodes', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ label, wsUrl, token })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Failed to connect cloud server');
+            showToast(
+                data.cloudNode?.connected ? `Connected cloud server: ${data.cloudNode.label}` : 'Cloud server saved; connecting in background',
+                data.cloudNode?.connected ? 'success' : 'info'
+            );
+        }
+        cloudPanelOpen = false;
+        await fetchAndShowAgents();
+    } catch (err) {
+        showToast(err.message || 'Cloud connection failed', 'error');
+    } finally {
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = 'Connect';
+        }
+    }
+}
+
+async function removeClusterNode(nodeId, nodeName, blockNode = false) {
+    const actionLabel = blockNode ? 'remove and block' : 'remove';
+    if (!confirm(`${actionLabel.charAt(0).toUpperCase() + actionLabel.slice(1)} "${nodeName}" from the cluster?\nActive tasks will fail over to remaining workers.`)) {
+        return;
+    }
+
+    try {
+        const res = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}/remove`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ block: blockNode, reason: blockNode ? 'Blocked from Head UI' : 'Removed from Head UI' })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to remove device');
+
+        cells.forEach(c => {
+            const sel = document.getElementById(`agent-select-${c.id}`);
+            if ((sel && sel.value === nodeId) || c.lastAgent === nodeId) {
+                const fallback = availableAgents.length > 1 ? 'auto' : 'current';
+                c.lastAgent = fallback;
+                if (sel) {
+                    sel.value = fallback;
+                    syncAgentSelectStyle(sel);
+                }
+            }
+        });
+        saveBuffer();
+        showToast(blockNode ? `Removed & blocked ${nodeName}` : `Removed ${nodeName}`, 'success');
+        await fetchAndShowAgents();
+    } catch (err) {
+        showToast(err.message || 'Could not remove node', 'error');
+    }
+}
+
+async function removeCloudConfig(cloudId, label) {
+    try {
+        const res = await fetch(`/api/cloud-nodes/${encodeURIComponent(cloudId)}`, { method: 'DELETE' });
+        if (!res.ok) throw new Error('Failed to remove cloud endpoint');
+        showToast(`Removed cloud endpoint ${label}`, 'info');
+        await fetchAndShowAgents();
+    } catch (err) {
+        showToast(err.message || 'Failed to remove cloud endpoint', 'error');
+    }
+}
+
+async function unblockClusterNode(nodeId) {
+    try {
+        const res = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}/unblock`, { method: 'POST' });
+        if (!res.ok) throw new Error('Failed to unblock node');
+        showToast(`Unblocked ${nodeId}`, 'success');
+        await fetchAndShowAgents();
+    } catch (err) {
+        showToast(err.message || 'Failed to unblock node', 'error');
+    }
+}
+
+function showAgentsModal(agents, cloudNodes = [], blockedNodes = []) {
     const existing = document.getElementById('agents-modal');
     if (existing) existing.remove();
 
     const totalCores = agents.reduce((sum, a) => sum + ((a.specs?.CPU?.physicalCores || a.specs?.CPU?.cores) || 0), 0);
+    const totalGpus = agents.reduce((sum, a) => sum + ((a.specs?.GPU || []).length), 0);
     const totalFreeRamGb = (agents.reduce((sum, a) => sum + ((a.specs?.RAM?.free || 0) / (1024 ** 3)), 0)).toFixed(1);
     const totalFreeDiskGb = Math.round(agents.reduce((sum, a) => {
         const d = (a.specs?.Disk && a.specs.Disk.length > 0) ? a.specs.Disk[0] : null;
         return sum + ((d?.available || 0) / (1024 ** 3));
     }, 0));
-    const totalBusyTasks = agents.reduce((sum, a) => sum + (a.activeTasks || 0), 0);
 
     const modal = document.createElement('div');
     modal.id = 'agents-modal';
@@ -1366,13 +1544,48 @@ function showAgentsModal(agents) {
         if (e.target === modal) closeAgentsModal();
     });
 
+    const pipCmd = 'pip install "git+https://github.com/sRiSh-JaNa-tech/ComputeFabric.git" && cf-cloud-worker run --mode server --listen-port 8765 --token computefabric-lan-secret';
+    const showCloudPanel = cloudPanelOpen || agents.length === 0;
+    const cloudPanelHtml = `
+        <div id="cloud-add-panel" class="cloud-add-panel ${showCloudPanel ? '' : 'hidden'}">
+            <div class="cloud-panel-header">
+                <div>
+                    <div class="cloud-panel-title">Connect Cloud Server or GPU Cluster</div>
+                    <div class="cloud-panel-sub">Run the nonstop self-healing worker package on any cloud VM, then connect by WebSocket URL.</div>
+                </div>
+                <label class="cloud-bulk-switch">
+                    <input type="checkbox" id="cloud-bulk-toggle" onchange="toggleCloudBulkMode(this.checked)">
+                    <span>Bulk GPU Cluster</span>
+                </label>
+            </div>
+            <div class="cloud-cmd-row">
+                <code class="cloud-cmd-code">${escapeHtml(pipCmd)}</code>
+                <button type="button" class="worker-secondary-btn" onclick="copyCloudCommand('${escapeHtml(pipCmd)}')">Copy</button>
+            </div>
+            <form class="cloud-form" onsubmit="submitCloudServerForm(event)">
+                <div id="cloud-single-fields" class="cloud-form-grid">
+                    <input type="text" id="cloud-label-input" class="cloud-input" placeholder="Label (e.g. aws-a100)" />
+                    <input type="text" id="cloud-url-input" class="cloud-input" placeholder="ws://cloud-ip:8765 or wss://..." />
+                </div>
+                <div id="cloud-bulk-fields" class="cloud-bulk-fields hidden">
+                    <input type="text" id="cloud-bulk-prefix" class="cloud-input" placeholder="Label prefix (e.g. gpu-cluster)" value="gpu-cluster" />
+                    <textarea id="cloud-bulk-urls" class="cloud-textarea" rows="3" placeholder="One cloud worker URL per line:&#10;ws://10.0.1.11:8765&#10;ws://10.0.1.12:8765"></textarea>
+                </div>
+                <div class="cloud-form-actions">
+                    <input type="password" id="cloud-token-input" class="cloud-input cloud-token-input" placeholder="Cluster Token (optional if matching Head)" />
+                    <button type="submit" id="cloud-connect-btn" class="worker-run-btn">Connect</button>
+                </div>
+            </form>
+        </div>
+    `;
+
     let bodyHtml = '';
 
     if (agents.length === 0) {
         bodyHtml = `
             <div class="modal-empty">
                 <p class="modal-empty-title">No worker nodes connected</p>
-                <p class="modal-empty-sub">Start a ComputeAgent container on any machine on your LAN to pool compute.</p>
+                <p class="modal-empty-sub">Start a ComputeAgent container on your LAN or connect a cloud VM / GPU cluster above.</p>
                 <pre class="modal-empty-code">docker compose -f docker-compose.worker.yml up --build -d</pre>
             </div>
         `;
@@ -1391,6 +1604,8 @@ function showAgentsModal(agents) {
             const statusLabel = isBusy
                 ? `BUSY ${agent.activeTasks}/${maxConcurrent}`
                 : `IDLE 0/${maxConcurrent}`;
+            const origin = agent.origin === 'cloud' ? 'cloud' : 'lan';
+            const originLabel = origin === 'cloud' ? 'CLOUD' : 'LAN';
 
             const totalRamGb = ram.total ? (ram.total / (1024 ** 3)).toFixed(1) : 0;
             const freeRamGb = ram.free ? (ram.free / (1024 ** 3)).toFixed(1) : 0;
@@ -1402,9 +1617,9 @@ function showAgentsModal(agents) {
             const lastSeen = new Date(agent.lastSeen || Date.now()).toLocaleTimeString();
 
             const cpuTitle = `${cpu.manufacturer || ''} ${cpu.brand || ''}`.trim() || 'Unknown CPU';
-            const gpuTitle = gpus.length > 0 ? gpus.map(g => g.name).join(', ') : 'No GPU (CPU-Only)';
+            const gpuTitle = gpus.length > 0 ? `${gpus.length}x ${gpus.map(g => g.name).join(', ')}` : 'No GPU (CPU-Only)';
             const gpuSub = gpus.length > 0 && gpus[0].memoryFreeMB != null
-                ? `${gpus[0].memoryFreeMB} / ${gpus[0].memoryTotalMB} MB VRAM free`
+                ? `${gpus.reduce((s, g) => s + (g.memoryFreeMB || 0), 0)} / ${gpus.reduce((s, g) => s + (g.memoryTotalMB || 0), 0)} MB VRAM free`
                 : `${os.platform || 'Linux'} ${os.arch || ''} · ${os.hostname || 'Container'}`.trim();
 
             return `
@@ -1413,12 +1628,16 @@ function showAgentsModal(agents) {
                         <div class="worker-identity">
                             <span class="worker-dot ${statusClass}"></span>
                             <span class="worker-name">${escapeHtml(agent.nodeName || agent.nodeId)}</span>
+                            <span class="worker-origin-tag ${origin}">${originLabel}</span>
+                            ${gpus.length > 0 ? `<span class="worker-origin-tag gpu">${gpus.length} GPU</span>` : ''}
                             <span class="worker-id">${escapeHtml(agent.nodeId)} &middot; ${escapeHtml(agent.ip || 'LAN')}</span>
                             <span class="worker-status-tag ${statusClass}">${statusLabel}</span>
                         </div>
                         <div class="worker-actions">
                             <span class="worker-ping">Ping ${escapeHtml(lastSeen)}</span>
                             <button type="button" class="worker-run-btn" onclick="runRemoteOnNode('${escapeHtml(agent.nodeId)}')">Run Active Cell</button>
+                            <button type="button" class="worker-remove-btn" onclick="removeClusterNode('${escapeHtml(agent.nodeId)}', '${escapeHtml(agent.nodeName || agent.nodeId)}', false)" title="Evict device from cluster">Remove</button>
+                            <button type="button" class="worker-block-btn" onclick="removeClusterNode('${escapeHtml(agent.nodeId)}', '${escapeHtml(agent.nodeName || agent.nodeId)}', true)" title="Evict and block device from reconnecting">Block</button>
                         </div>
                     </div>
                     <div class="worker-spec-grid">
@@ -1451,16 +1670,49 @@ function showAgentsModal(agents) {
         }).join('');
     }
 
+    const pendingCloud = (cloudNodes || []).filter(c => c.status !== 'connected');
+    let extraSectionsHtml = '';
+    if (pendingCloud.length > 0) {
+        extraSectionsHtml += `
+            <div class="cluster-sublist">
+                <div class="cluster-sublist-title">Saved Cloud Endpoints (Disconnected / Connecting)</div>
+                ${pendingCloud.map(c => `
+                    <div class="cluster-sublist-row">
+                        <span><strong>${escapeHtml(c.label)}</strong> · <code>${escapeHtml(c.wsUrl)}</code> · ${escapeHtml(c.status)}${c.lastError ? ` (${escapeHtml(c.lastError)})` : ''}</span>
+                        <button type="button" class="worker-remove-btn" onclick="removeCloudConfig('${escapeHtml(c.id)}', '${escapeHtml(c.label)}')">Remove</button>
+                    </div>
+                `).join('')}
+            </div>
+        `;
+    }
+
+    if ((blockedNodes || []).length > 0) {
+        extraSectionsHtml += `
+            <div class="cluster-sublist">
+                <div class="cluster-sublist-title">Blocked Devices</div>
+                ${blockedNodes.map(b => `
+                    <div class="cluster-sublist-row">
+                        <span><strong>${escapeHtml(b.nodeName)}</strong> (<code>${escapeHtml(b.nodeId)}</code>) · ${escapeHtml(b.reason)}</span>
+                        <button type="button" class="worker-secondary-btn" onclick="unblockClusterNode('${escapeHtml(b.nodeId)}')">Unblock</button>
+                    </div>
+                `).join('')}
+            </div>
+        `;
+    }
+
     modal.innerHTML = `
         <div class="modal-dialog" id="agents-modal-box" role="dialog" aria-modal="true" aria-label="Cluster Workers">
             <div class="modal-header">
                 <div class="modal-title-group">
                     <h2 class="modal-title">Cluster Workers</h2>
-                    <span class="modal-subtitle">${agents.length} online</span>
+                    <span class="modal-subtitle">${agents.length} online${totalGpus > 0 ? ` · ${totalGpus} GPU${totalGpus > 1 ? 's' : ''}` : ''}</span>
                 </div>
-                <button type="button" class="icon-btn" onclick="closeAgentsModal()" aria-label="Close">
-                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                </button>
+                <div class="modal-header-actions">
+                    <button type="button" class="worker-run-btn" onclick="toggleCloudAddPanel()">+ Add Cloud Server</button>
+                    <button type="button" class="icon-btn" onclick="closeAgentsModal()" aria-label="Close">
+                        <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                    </button>
+                </div>
             </div>
             <div class="modal-stats-strip">
                 <div class="stat-cell">
@@ -1472,15 +1724,15 @@ function showAgentsModal(agents) {
                     <div class="stat-value">${totalCores}</div>
                 </div>
                 <div class="stat-cell">
+                    <div class="stat-label">GPUs</div>
+                    <div class="stat-value">${totalGpus}</div>
+                </div>
+                <div class="stat-cell">
                     <div class="stat-label">Free RAM</div>
                     <div class="stat-value">${totalFreeRamGb} GB</div>
                 </div>
-                <div class="stat-cell">
-                    <div class="stat-label">Free Storage</div>
-                    <div class="stat-value">${totalFreeDiskGb} GB</div>
-                </div>
             </div>
-            <div class="modal-body">${bodyHtml}</div>
+            <div class="modal-body">${cloudPanelHtml}${bodyHtml}${extraSectionsHtml}</div>
         </div>
     `;
 
@@ -1531,16 +1783,26 @@ async function pollAgents() {
 }
 
 function updateAllAgentDropdowns() {
+    const hasAnyGpu = availableAgents.some(a => (a.specs?.GPU || []).length > 0);
     const dropdowns = document.querySelectorAll('.agent-dropdown');
     dropdowns.forEach(select => {
         const currentVal = select.value;
         select.innerHTML = '<option value="current">Local Kernel</option><option value="auto">Auto (Cluster)</option>';
+        if (hasAnyGpu) {
+            const gpuOpt = document.createElement('option');
+            gpuOpt.value = 'auto-gpu';
+            gpuOpt.textContent = 'Auto (GPU)';
+            select.appendChild(gpuOpt);
+        }
         availableAgents.forEach(agent => {
             const opt = document.createElement('option');
             opt.value = agent.nodeId;
             const label = agent.nodeName || agent.nodeId.substring(0, 12);
             const suffix = agent.nodeId.slice(-6);
-            opt.textContent = label.includes(suffix) ? `Worker: ${label}` : `Worker: ${label} (${suffix})`;
+            const gpus = agent.specs?.GPU || [];
+            const prefix = agent.origin === 'cloud' ? 'Cloud' : 'Worker';
+            const gpuBadge = gpus.length > 0 ? ` · ${gpus.length}x GPU` : '';
+            opt.textContent = (label.includes(suffix) ? `${prefix}: ${label}` : `${prefix}: ${label} (${suffix})`) + gpuBadge;
             select.appendChild(opt);
         });
 
@@ -1645,6 +1907,7 @@ function getCellTargetValue(cell) {
 function getTargetDisplayLabel(target, selEl = null) {
     if (target === 'current') return 'Local Kernel';
     if (target === 'auto') return 'Auto (Cluster)';
+    if (target === 'auto-gpu') return 'Auto (GPU)';
     const matched = availableAgents.find(a => a.nodeId === target);
     if (matched) {
         return matched.nodeName ? `Worker: ${matched.nodeName} (${matched.nodeId})` : `Worker: ${matched.nodeId}`;

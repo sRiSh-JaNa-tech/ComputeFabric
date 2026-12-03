@@ -34,6 +34,22 @@ export class SqliteStateStore {
         duration_ms INTEGER,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS cloud_nodes (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        ws_url TEXT NOT NULL,
+        token TEXT,
+        node_id TEXT,
+        status TEXT NOT NULL,
+        last_error TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS blocked_nodes (
+        node_id TEXT PRIMARY KEY,
+        node_name TEXT,
+        reason TEXT,
+        blocked_at INTEGER NOT NULL
+      );
     `);
   }
 
@@ -141,6 +157,122 @@ export class SqliteStateStore {
         duration_ms = excluded.duration_ms
     `);
     stmt.run(taskId, nodeId, nodeName, status, durationMs ?? null, Date.now());
+  }
+
+  upsertCloudNode(record: {
+    id: string;
+    label: string;
+    wsUrl: string;
+    token?: string;
+    nodeId?: string | null;
+    status?: string;
+    lastError?: string | null;
+  }): void {
+    const stmt = this.db.prepare(`
+      INSERT INTO cloud_nodes (id, label, ws_url, token, node_id, status, last_error, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        label = excluded.label,
+        ws_url = excluded.ws_url,
+        token = excluded.token,
+        node_id = COALESCE(excluded.node_id, cloud_nodes.node_id),
+        status = excluded.status,
+        last_error = excluded.last_error
+    `);
+    stmt.run(
+      record.id,
+      record.label,
+      record.wsUrl,
+      record.token || '',
+      record.nodeId ?? null,
+      record.status || 'connecting',
+      record.lastError ?? null,
+      Date.now()
+    );
+  }
+
+  updateCloudNodeState(
+    id: string,
+    state: { nodeId?: string | null; status: string; lastError?: string | null }
+  ): void {
+    const stmt = this.db.prepare(`
+      UPDATE cloud_nodes
+      SET node_id = COALESCE(?, node_id),
+          status = ?,
+          last_error = ?
+      WHERE id = ?
+    `);
+    stmt.run(state.nodeId ?? null, state.status, state.lastError ?? null, id);
+  }
+
+  getCloudNodes(): Array<{
+    id: string;
+    label: string;
+    wsUrl: string;
+    token: string;
+    nodeId: string | null;
+    status: string;
+    lastError: string | null;
+    createdAt: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        'SELECT id, label, ws_url, token, node_id, status, last_error, created_at FROM cloud_nodes ORDER BY created_at ASC'
+      )
+      .all() as Array<any>;
+    return rows.map((r) => ({
+      id: r.id,
+      label: r.label,
+      wsUrl: r.ws_url,
+      token: r.token || '',
+      nodeId: r.node_id || null,
+      status: r.status,
+      lastError: r.last_error || null,
+      createdAt: r.created_at,
+    }));
+  }
+
+  getCloudNode(id: string) {
+    return this.getCloudNodes().find((n) => n.id === id) || null;
+  }
+
+  deleteCloudNode(id: string): boolean {
+    const result = this.db.prepare('DELETE FROM cloud_nodes WHERE id = ?').run(id);
+    return Number(result.changes) > 0;
+  }
+
+  blockNode(nodeId: string, nodeName?: string, reason?: string): void {
+    const stmt = this.db.prepare(`
+      INSERT INTO blocked_nodes (node_id, node_name, reason, blocked_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(node_id) DO UPDATE SET
+        node_name = excluded.node_name,
+        reason = excluded.reason,
+        blocked_at = excluded.blocked_at
+    `);
+    stmt.run(nodeId, nodeName || nodeId, reason || 'Removed by Head', Date.now());
+  }
+
+  unblockNode(nodeId: string): boolean {
+    const result = this.db.prepare('DELETE FROM blocked_nodes WHERE node_id = ?').run(nodeId);
+    return Number(result.changes) > 0;
+  }
+
+  isNodeBlocked(nodeId: string): boolean {
+    const row = this.db.prepare('SELECT 1 FROM blocked_nodes WHERE node_id = ?').get(nodeId);
+    return Boolean(row);
+  }
+
+  getBlockedNodes(): Array<{ nodeId: string; nodeName: string; reason: string; blockedAt: number }> {
+    const rows = this.db
+      .prepare('SELECT node_id, node_name, reason, blocked_at FROM blocked_nodes ORDER BY blocked_at DESC')
+      .all() as Array<any>;
+    return rows.map((r) => ({
+      nodeId: r.node_id,
+      nodeName: r.node_name || r.node_id,
+      reason: r.reason || '',
+      blockedAt: r.blocked_at,
+    }));
   }
 
   close(): void {

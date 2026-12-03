@@ -47,10 +47,12 @@ class ComputeFabricRuntime:
             specs = a.get("specs") or {}
             cpu = specs.get("CPU") or {}
             ram = specs.get("RAM") or {}
+            gpus = specs.get("GPU") or []
             summary.append(
                 {
                     "nodeId": a.get("nodeId"),
                     "nodeName": a.get("nodeName") or a.get("nodeId"),
+                    "origin": a.get("origin", "lan"),
                     "ip": a.get("ip"),
                     "status": a.get("status", "idle"),
                     "activeTasks": a.get("activeTasks", 0),
@@ -59,12 +61,15 @@ class ComputeFabricRuntime:
                     "cpuLoadPercent": cpu.get("loadPercent"),
                     "ramFreeGB": round((ram.get("free") or 0) / (1024 ** 3), 2),
                     "ramTotalGB": round((ram.get("total") or 0) / (1024 ** 3), 2),
+                    "gpuCount": len(gpus),
+                    "gpus": gpus,
                 }
             )
         return summary
 
-    def _execute_callable(self, fn, args, kwargs, target="auto", timeout=300):
+    def _execute_callable(self, fn, args, kwargs, target="auto", timeout=300, require_gpu=False):
         task_id = f"cf-submit-{uuid.uuid4().hex[:10]}"
+        effective_target = "auto-gpu" if (require_gpu and target == "auto") else target
         payload = {
             "mode": "callable",
             "fn_b64": base64.b64encode(cloudpickle.dumps(fn)).decode("ascii"),
@@ -76,10 +81,11 @@ class ComputeFabricRuntime:
             headers=self._headers(),
             json={
                 "type": "execute",
-                "nodeId": target,
+                "nodeId": effective_target,
                 "taskId": task_id,
                 "payload": payload,
                 "timeoutMs": int(timeout * 1000),
+                "requireGpu": bool(require_gpu),
             },
             timeout=timeout + 10,
         )
@@ -96,17 +102,17 @@ class ComputeFabricRuntime:
             return cloudpickle.loads(base64.b64decode(data["result_b64"].encode("ascii")))
         return None
 
-    def submit(self, fn, *args, target="auto", timeout=300, **kwargs) -> RemoteFuture:
+    def submit(self, fn, *args, target="auto", timeout=300, require_gpu=False, **kwargs) -> RemoteFuture:
         """Asynchronously submit a Python callable to an auto-selected or named worker."""
         task_id = f"cf-future-{uuid.uuid4().hex[:10]}"
-        fut = self._executor.submit(self._execute_callable, fn, args, kwargs, target, timeout)
+        fut = self._executor.submit(self._execute_callable, fn, args, kwargs, target, timeout, require_gpu)
         return RemoteFuture(fut, task_id=task_id, target=target)
 
     def gather(self, futures, timeout=None):
         """Wait for a list of RemoteFutures and return their results in order."""
         return [f.result(timeout=timeout) for f in futures]
 
-    def map(self, fn, items, chunk_size=None, timeout=300, fallback_local=True):
+    def map(self, fn, items, chunk_size=None, timeout=300, fallback_local=True, require_gpu=False):
         """Distribute `fn(item)` across all connected worker containers in parallel."""
         item_list = list(items)
         if not item_list:
@@ -117,11 +123,13 @@ class ComputeFabricRuntime:
         except Exception:
             workers = []
 
+        workers = [w for w in workers if not require_gpu or w.get("gpuCount", 0) > 0]
         if not workers:
-            if fallback_local:
+            if fallback_local and not require_gpu:
                 print("[cf.map] No worker containers connected; executing locally.", flush=True)
                 return [fn(x) for x in item_list]
-            raise RuntimeError("No worker containers connected to distribute cf.map()")
+            msg = "No GPU worker nodes connected to distribute cf.map(require_gpu=True)" if require_gpu else "No worker containers connected to distribute cf.map()"
+            raise RuntimeError(msg)
 
         total_slots = max(1, sum(max(1, w.get("maxConcurrent", 1)) for w in workers))
         if chunk_size is None:
@@ -138,6 +146,7 @@ class ComputeFabricRuntime:
                 {
                     "taskId": f"cf-map-{uuid.uuid4().hex[:8]}-{idx}",
                     "type": "execute",
+                    "requireGpu": bool(require_gpu),
                     "payload": {
                         "mode": "map_chunk",
                         "fn_b64": fn_b64,
@@ -149,7 +158,13 @@ class ComputeFabricRuntime:
         resp = requests.post(
             f"{self.comm_server_url}/distribute/batch",
             headers=self._headers(),
-            json={"batchId": batch_id, "tasks": batch_tasks, "maxRetries": 2, "timeoutMs": int(timeout * 1000)},
+            json={
+                "batchId": batch_id,
+                "tasks": batch_tasks,
+                "maxRetries": 2,
+                "timeoutMs": int(timeout * 1000),
+                "requireGpu": bool(require_gpu),
+            },
             timeout=timeout + 15,
         )
         resp.raise_for_status()

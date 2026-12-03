@@ -24,9 +24,9 @@ RUN chown -R cfworker:cfworker /app
 USER cfworker
 WORKDIR /workspace
 
-EXPOSE 5000
+EXPOSE 5000 8765
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"
 
-CMD ["python", "/app/src/agent.py"]
+CMD ["python", "/app/src/supervisor.py"]

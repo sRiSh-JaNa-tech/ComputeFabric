@@ -546,11 +546,70 @@ button {
     background-color: var(--bg-surface);
 }
 
-.tb-btn-parallel:hover,
-.tb-btn-parallel.has-selection {
+.tb-btn-parallel:hover:not(:disabled),
+.tb-btn-parallel.has-selection:not(:disabled) {
     background-color: var(--accent-dim);
     border-color: var(--accent-border);
     color: var(--accent);
+}
+
+.tb-btn-parallel:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    color: var(--text-muted);
+    background-color: var(--bg-surface);
+    border-color: var(--border);
+}
+
+.menu-item:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    pointer-events: none;
+}
+
+.tb-tooltip-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+}
+
+.tb-tooltip {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    width: 270px;
+    padding: 9px 11px;
+    border-radius: 7px;
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-popover);
+    color: var(--text-secondary);
+    text-align: left;
+    line-height: 1.45;
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(-3px);
+    transition: opacity 0.14s ease, transform 0.14s ease;
+    z-index: 60;
+}
+
+.tb-tooltip-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin-bottom: 3px;
+}
+
+.tb-tooltip-body {
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--text-secondary);
+}
+
+.tb-tooltip-wrap:hover .tb-tooltip,
+.tb-tooltip-wrap:focus-within .tb-tooltip {
+    opacity: 1;
+    transform: translateY(0);
 }
 
 .selection-chip {
@@ -1640,6 +1699,190 @@ button {
 .worker-run-btn:hover {
     background-color: var(--accent);
     color: #0b0c0e;
+}
+
+.modal-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.worker-origin-tag {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 3px;
+    border: 1px solid var(--border);
+    text-transform: uppercase;
+}
+
+.worker-origin-tag.lan {
+    color: var(--text-secondary);
+    background-color: var(--bg-canvas);
+}
+
+.worker-origin-tag.cloud {
+    color: var(--accent);
+    background-color: var(--accent-dim);
+    border-color: var(--accent-border);
+}
+
+.worker-origin-tag.gpu {
+    color: var(--run);
+    background-color: var(--run-dim);
+    border-color: rgba(52, 211, 153, 0.28);
+}
+
+.worker-secondary-btn,
+.worker-remove-btn,
+.worker-block-btn {
+    height: 25px;
+    padding: 0 8px;
+    border-radius: 4px;
+    font-size: 11.5px;
+    font-weight: 500;
+    border: 1px solid var(--border);
+    background-color: var(--bg-canvas);
+    color: var(--text-secondary);
+    transition: background-color 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.worker-secondary-btn:hover {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+}
+
+.worker-remove-btn:hover,
+.worker-block-btn:hover {
+    background-color: var(--danger-dim);
+    border-color: var(--danger-border);
+    color: var(--danger);
+}
+
+.cloud-add-panel {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.cloud-panel-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.cloud-panel-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.cloud-panel-sub {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-top: 2px;
+}
+
+.cloud-bulk-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+
+.cloud-cmd-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.cloud-cmd-code {
+    flex: 1;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    background-color: var(--bg-canvas);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    overflow-x: auto;
+    white-space: nowrap;
+}
+
+.cloud-form {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.cloud-form-grid {
+    display: grid;
+    grid-template-columns: 1fr 2fr;
+    gap: 8px;
+}
+
+.cloud-bulk-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.cloud-form-actions {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+
+.cloud-input,
+.cloud-textarea {
+    width: 100%;
+    padding: 6px 9px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background-color: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-family: 'JetBrains Mono', monospace;
+}
+
+.cloud-token-input {
+    flex: 1;
+}
+
+.cluster-sublist {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    background-color: var(--bg-surface);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.cluster-sublist-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+}
+
+.cluster-sublist-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--text-secondary);
 }
 
 .worker-spec-grid {

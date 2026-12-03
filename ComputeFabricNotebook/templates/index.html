@@ -126,7 +126,7 @@
                             <span>Run Selected Cell</span>
                             <kbd>Shift+Enter</kbd>
                         </button>
-                        <button type="button" class="menu-item" onclick="runSelectedParallel()">
+                        <button type="button" id="menu-parallel-run-btn" class="menu-item" onclick="runSelectedParallel()" disabled>
                             <span>Distribute Selected in Parallel</span>
                         </button>
                         <div class="menu-sep"></div>
@@ -269,12 +269,18 @@
                 <button type="button" class="selection-clear-btn" onclick="clearCellSelection()" title="Clear selection (Esc)">&times;</button>
             </div>
 
-            <button type="button" id="parallel-run-btn" class="tb-btn tb-btn-parallel" onclick="runSelectedParallel()" title="Distribute selected cells across cluster workers in parallel">
-                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
-                </svg>
-                <span>Distribute Parallel</span>
-            </button>
+            <div class="tb-tooltip-wrap">
+                <button type="button" id="parallel-run-btn" class="tb-btn tb-btn-parallel" onclick="runSelectedParallel()" aria-describedby="parallel-run-tooltip" disabled>
+                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+                    </svg>
+                    <span>Distribute Parallel</span>
+                </button>
+                <div id="parallel-run-tooltip" class="tb-tooltip" role="tooltip">
+                    <div class="tb-tooltip-title">Distribute Selected Cells in Parallel</div>
+                    <div class="tb-tooltip-body">Select one or more code cells via their left gutters (or Shift+Click) to enable. Runs all selected cells at the same time across connected cluster workers.</div>
+                </div>
+            </div>
 
             <div class="tb-sep"></div>
 

@@ -1,0 +1,12 @@
+# Optional Compose override to expose Cloud Server WS port (8765) and/or attach NVIDIA GPUs
+# using the SAME unified computefabric-worker:latest image:
+#   Cloud CPU VM:  docker compose -f docker-compose.worker.yml -f docker-compose.cloud.yml up -d
+#   Cloud GPU VM:  docker compose -f docker-compose.worker.yml -f docker-compose.cloud.yml -f docker-compose.gpu.yml up -d
+services:
+  worker:
+    environment:
+      CF_AGENT_MODE: "${CF_AGENT_MODE:-server}"
+      CF_LISTEN_PORT: "${CF_LISTEN_PORT:-8765}"
+      CF_NODE_ORIGIN: "cloud"
+    ports:
+      - "${CF_LISTEN_PORT:-8765}:8765"

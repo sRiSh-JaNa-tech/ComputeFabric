@@ -611,6 +611,56 @@ def api_available():
         return jsonify({"status": "error", "agents": [], "error": str(e)}), 502
 
 
+def _proxy_comm(method: str, path: str, payload=None, timeout: float = 10):
+    try:
+        resp = requests.request(
+            method,
+            f"{COMM_SERVER_URL}{path}",
+            headers=_comm_headers(),
+            json=payload,
+            timeout=timeout,
+        )
+        try:
+            body = resp.json()
+        except Exception:
+            body = {"error": resp.text}
+        return jsonify(body), resp.status_code
+    except Exception as e:
+        return jsonify({"status": "error", "error": str(e)}), 502
+
+
+@app.route("/api/cloud-nodes", methods=["GET", "POST"])
+def api_cloud_nodes():
+    if request.method == "POST":
+        return _proxy_comm("POST", "/cloud-nodes", request.get_json(silent=True) or {}, timeout=10)
+    return _proxy_comm("GET", "/cloud-nodes")
+
+
+@app.route("/api/cloud-nodes/batch", methods=["POST"])
+def api_cloud_nodes_batch():
+    return _proxy_comm("POST", "/cloud-nodes/batch", request.get_json(silent=True) or {}, timeout=15)
+
+
+@app.route("/api/cloud-nodes/<cloud_id>", methods=["DELETE"])
+def api_delete_cloud_node(cloud_id):
+    return _proxy_comm("DELETE", f"/cloud-nodes/{cloud_id}")
+
+
+@app.route("/api/nodes/<node_id>/remove", methods=["POST"])
+def api_remove_node(node_id):
+    return _proxy_comm("POST", f"/nodes/{node_id}/remove", request.get_json(silent=True) or {})
+
+
+@app.route("/api/nodes/blocked", methods=["GET"])
+def api_blocked_nodes():
+    return _proxy_comm("GET", "/nodes/blocked")
+
+
+@app.route("/api/nodes/<node_id>/unblock", methods=["POST"])
+def api_unblock_node(node_id):
+    return _proxy_comm("POST", f"/nodes/{node_id}/unblock", {})
+
+
 @app.route("/api/execute", methods=["POST"])
 @app.route("/api/execute/<node_id>", methods=["POST"])
 def execute_code(node_id="current"):

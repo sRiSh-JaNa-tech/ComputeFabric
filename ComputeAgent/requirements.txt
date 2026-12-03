@@ -1,6 +1,7 @@
 flask-cors
 flask
 websocket-client
+websockets
 requests
 psutil
 python-dotenv

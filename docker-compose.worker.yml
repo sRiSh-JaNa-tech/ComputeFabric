@@ -13,7 +13,10 @@ services:
       COMM_SERVER_URL: "${COMM_SERVER_URL:-ws://host.docker.internal:8000}"
       CF_CLUSTER_TOKEN: "${CF_CLUSTER_TOKEN:-computefabric-lan-secret}"
       CF_NODE_NAME: "${CF_NODE_NAME:-}"
+      CF_AGENT_MODE: "${CF_AGENT_MODE:-client}"
+      CF_LISTEN_PORT: "${CF_LISTEN_PORT:-8765}"
       CF_MAX_CONCURRENT_TASKS: "${CF_MAX_CONCURRENT_TASKS:-2}"
+      CF_GPU_PER_TASK: "${CF_GPU_PER_TASK:-0}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     deploy:

@@ -1,16 +1,25 @@
 import ast
+import asyncio
 import concurrent.futures
+import concurrent.futures.process
+import gc
 import multiprocessing
 import queue
 import secrets
 
 import cloudpickle
+import psutil
 from IPython.core.interactiveshell import InteractiveShell
 from traitlets.config import Config
 
-from cf_worker_runtime import WorkerComputeFabricRuntime
-from dist_worker import run_distributed_callable
-from imports import *
+try:
+    from .cf_worker_runtime import WorkerComputeFabricRuntime
+    from .dist_worker import run_distributed_callable
+    from .imports import *
+except ImportError:
+    from cf_worker_runtime import WorkerComputeFabricRuntime
+    from dist_worker import run_distributed_callable
+    from imports import *
 
 load_dotenv()
 
@@ -370,8 +379,15 @@ NODE_NAME = os.getenv("CF_NODE_NAME") or socket.gethostname() or "worker"
 NODE_ID = os.getenv("CF_NODE_ID") or f"{NODE_NAME}-{''.join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(6))}"
 CLUSTER_TOKEN = os.getenv("CF_CLUSTER_TOKEN", "")
 COMM_SERVER_URL = os.getenv("COMM_SERVER_URL", "").strip()
+AGENT_MODE = os.getenv("CF_AGENT_MODE", "client").strip().lower()
+LISTEN_HOST = os.getenv("CF_LISTEN_HOST", "0.0.0.0").strip()
+LISTEN_PORT = int(os.getenv("CF_LISTEN_PORT", "8765"))
 DISCOVERY_PORT = int(os.getenv("CF_DISCOVERY_PORT", "5381"))
 MAX_CONCURRENT_TASKS = max(1, int(os.getenv("CF_MAX_CONCURRENT_TASKS", str(min(4, os.cpu_count() or 1)))))
+GPU_PER_TASK = os.getenv("CF_GPU_PER_TASK", "0").strip().lower() in ("1", "true", "yes")
+NODE_ORIGIN = os.getenv("CF_NODE_ORIGIN", "cloud" if AGENT_MODE == "server" else "lan").strip().lower()
+EVICT_EXIT_CODE = 42
+STARTED_AT = time.time()
 
 ws_send_lock = threading.Lock()
 
@@ -452,15 +468,65 @@ class AgentState:
         self.retry_count = 0
         self.last_heartbeat = None
         self.active_ws = None
+        self.evicted = False
+        self.evict_reason = None
+        self.heal_count = 0
+        self.last_heal_reason = None
 
 
 state = AgentState()
 task_queue = queue.Queue()
 TASK_THREAD_ID = None
-process_pool = concurrent.futures.ProcessPoolExecutor(
-    max_workers=MAX_CONCURRENT_TASKS,
-    mp_context=multiprocessing.get_context("spawn"),
-)
+pool_lock = threading.Lock()
+gpu_rr_lock = threading.Lock()
+gpu_rr_counter = 0
+
+
+def _create_process_pool():
+    return concurrent.futures.ProcessPoolExecutor(
+        max_workers=MAX_CONCURRENT_TASKS,
+        mp_context=multiprocessing.get_context("spawn"),
+    )
+
+
+process_pool = _create_process_pool()
+
+
+def get_process_pool():
+    with pool_lock:
+        return process_pool
+
+
+def recreate_process_pool(reason: str):
+    """Self-heal a broken ProcessPoolExecutor after a subprocess OOM or crash."""
+    global process_pool
+    with pool_lock:
+        old_pool = process_pool
+        process_pool = _create_process_pool()
+        state.heal_count += 1
+        state.last_heal_reason = f"ProcessPool recreated: {reason}"
+    try:
+        old_pool.shutdown(wait=False, cancel_futures=True)
+    except Exception:
+        pass
+    agent_log(f"[Self-Heal] {state.last_heal_reason}")
+    return process_pool
+
+
+def _next_gpu_id():
+    global gpu_rr_counter
+    if not GPU_PER_TASK:
+        return None
+    try:
+        gpus = get_system_info().get("GPU") or []
+    except Exception:
+        gpus = []
+    if not gpus:
+        return None
+    with gpu_rr_lock:
+        idx = gpu_rr_counter % len(gpus)
+        gpu_rr_counter += 1
+    return idx
 
 
 def _discover_lan_head(timeout_sec=2.0):
@@ -486,8 +552,10 @@ def connect_host():
     """Resolve Head CommServer WebSocket URL (env -> LAN UDP discovery)."""
     if COMM_SERVER_URL:
         url = COMM_SERVER_URL
-        if url.startswith("http"):
-            url = url.replace("http", "ws", 1)
+        if url.startswith("https://"):
+            url = url.replace("https://", "wss://", 1)
+        elif url.startswith("http://"):
+            url = url.replace("http://", "ws://", 1)
         agent_log(f"Using configured COMM_SERVER_URL: {url}")
         return url
 
@@ -514,42 +582,66 @@ def _handle_distributed_task(ws, data):
     items_b64 = payload.get("items_b64")
 
     def _run():
-        try:
-            future = process_pool.submit(
-                run_distributed_callable,
-                mode,
-                fn_b64,
-                args_b64,
-                kwargs_b64,
-                items_b64,
+        gpu_id = _next_gpu_id()
+        last_exc = None
+        for attempt in range(2):
+            pool = get_process_pool()
+            try:
+                future = pool.submit(
+                    run_distributed_callable,
+                    mode,
+                    fn_b64,
+                    args_b64,
+                    kwargs_b64,
+                    items_b64,
+                    gpu_id,
+                )
+                res = future.result()
+                if state.active_ws and state.is_connected:
+                    ws_send_json(
+                        state.active_ws,
+                        {
+                            "type": "execute_result",
+                            "nodeId": NODE_ID,
+                            "taskId": task_id,
+                            "output": res.get("output", ""),
+                            "error": res.get("error"),
+                            "images": [],
+                            "result_b64": res.get("result_b64"),
+                        },
+                    )
+                return
+            except (concurrent.futures.process.BrokenProcessPool, EOFError, BrokenPipeError) as exc:
+                last_exc = exc
+                recreate_process_pool(f"{type(exc).__name__} on task {task_id}")
+            except Exception:
+                last_exc = None
+                if state.active_ws and state.is_connected:
+                    ws_send_json(
+                        state.active_ws,
+                        {
+                            "type": "execute_result",
+                            "nodeId": NODE_ID,
+                            "taskId": task_id,
+                            "output": "",
+                            "error": traceback.format_exc(),
+                            "images": [],
+                        },
+                    )
+                return
+
+        if state.active_ws and state.is_connected:
+            ws_send_json(
+                state.active_ws,
+                {
+                    "type": "execute_result",
+                    "nodeId": NODE_ID,
+                    "taskId": task_id,
+                    "output": "",
+                    "error": f"Worker pool crashed and recovered; retry failed: {last_exc}",
+                    "images": [],
+                },
             )
-            res = future.result()
-            if state.active_ws and state.is_connected:
-                ws_send_json(
-                    state.active_ws,
-                    {
-                        "type": "execute_result",
-                        "nodeId": NODE_ID,
-                        "taskId": task_id,
-                        "output": res.get("output", ""),
-                        "error": res.get("error"),
-                        "images": [],
-                        "result_b64": res.get("result_b64"),
-                    },
-                )
-        except Exception:
-            if state.active_ws and state.is_connected:
-                ws_send_json(
-                    state.active_ws,
-                    {
-                        "type": "execute_result",
-                        "nodeId": NODE_ID,
-                        "taskId": task_id,
-                        "output": "",
-                        "error": traceback.format_exc(),
-                        "images": [],
-                    },
-                )
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -711,8 +803,198 @@ def process_queue_tasks():
             agent_log(f"Error processing task: {e}")
 
 
+def _handle_eviction(reason: str, ws=None):
+    state.evicted = True
+    state.evict_reason = reason
+    state.is_connected = False
+    state.active_ws = None
+    agent_log(f"[Evicted] {reason}")
+    if ws is not None:
+        try:
+            ws.close()
+        except Exception:
+            pass
+    # Exit with EVICT_EXIT_CODE so cf-cloud-worker supervisor stops cleanly instead of thrashing
+    threading.Timer(0.25, lambda: os._exit(EVICT_EXIT_CODE)).start()
+
+
+def _dispatch_incoming_message(ws, message):
+    try:
+        data = json.loads(message)
+        msg_type = data.get("type")
+        if msg_type == "auth_error":
+            msg = data.get("message") or "Authentication rejected"
+            code = data.get("code")
+            agent_log(f"Authentication rejected ({code}): {msg}")
+            if code == "node_blocked":
+                _handle_eviction(msg, ws)
+                return
+            ws.close()
+            return
+        if msg_type == "evict":
+            reason = data.get("reason") or "Removed from cluster by Head"
+            _handle_eviction(reason, ws)
+            return
+        if msg_type == "interrupt":
+            agent_log("Interrupt received!")
+            import ctypes
+
+            res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                ctypes.c_long(TASK_THREAD_ID), ctypes.py_object(KeyboardInterrupt)
+            )
+            if res != 1:
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_long(TASK_THREAD_ID), 0)
+            return
+        if msg_type == "cf_rpc_result":
+            req_id = data.get("requestId")
+            with pending_rpc_lock:
+                q = pending_rpcs.get(req_id)
+            if q is not None:
+                q.put(data)
+            return
+        if msg_type == "execute" and (data.get("payload") or {}).get("mode") in (
+            "callable",
+            "map_chunk",
+        ):
+            _handle_distributed_task(ws, data)
+            return
+        task_queue.put(data)
+    except Exception as e:
+        agent_log(f"Error queueing message: {e}")
+
+
+def _make_register_payload():
+    return {
+        "type": "register",
+        "nodeId": NODE_ID,
+        "nodeName": NODE_NAME,
+        "role": "worker",
+        "origin": NODE_ORIGIN,
+        "token": CLUSTER_TOKEN,
+        "maxConcurrent": MAX_CONCURRENT_TASKS,
+        "specs": get_system_info(),
+    }
+
+
+def _start_heartbeat_thread(ws):
+    def send_heartbeat():
+        beat_count = 0
+        while state.is_connected and state.active_ws is ws and not state.evicted:
+            try:
+                beat_count += 1
+                payload = {"type": "heartbeat", "nodeId": NODE_ID}
+                if beat_count % 3 == 0:
+                    payload["specs"] = get_system_info()
+                ws_send_json(ws, payload)
+                state.last_heartbeat = time.time()
+            except Exception:
+                break
+            time.sleep(5)
+
+    threading.Thread(target=send_heartbeat, daemon=True).start()
+
+
+def _self_heal_loop():
+    """Periodic watchdog inside the worker process to cure memory/socket issues."""
+    while not state.evicted:
+        time.sleep(30)
+        try:
+            mem_pct = psutil.virtual_memory().percent
+            if mem_pct >= 85.0:
+                gc.collect()
+                state.heal_count += 1
+                state.last_heal_reason = f"High RAM ({mem_pct:.1f}%): ran gc.collect()"
+                agent_log(f"[Self-Heal] {state.last_heal_reason}")
+
+            if state.is_connected and state.last_heartbeat and (time.time() - state.last_heartbeat) > 35:
+                ws = state.active_ws
+                state.heal_count += 1
+                state.last_heal_reason = "Stale heartbeat (>35s): recycled WebSocket"
+                agent_log(f"[Self-Heal] {state.last_heal_reason}")
+                if ws is not None:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+
+class _ServerWsAdapter:
+    """Thread-safe WebSocket wrapper for asyncio websockets server connections."""
+
+    def __init__(self, ws, loop):
+        self._ws = ws
+        self._loop = loop
+
+    def send(self, raw: str):
+        fut = asyncio.run_coroutine_threadsafe(self._ws.send(raw), self._loop)
+        return fut.result(timeout=15)
+
+    def close(self):
+        try:
+            asyncio.run_coroutine_threadsafe(self._ws.close(), self._loop)
+        except Exception:
+            pass
+
+
+def _start_server_mode():
+    import websockets
+
+    agent_log(f"[Server Mode] Listening for Head connection on ws://{LISTEN_HOST}:{LISTEN_PORT}")
+
+    async def handle_head(ws):
+        headers = getattr(getattr(ws, "request", None), "headers", None) or getattr(ws, "request_headers", {})
+        header_token = headers.get("X-CF-Token") or headers.get("x-cf-token") or ""
+        if CLUSTER_TOKEN and header_token != CLUSTER_TOKEN:
+            await ws.close(4001, "Unauthorized")
+            return
+
+        loop = asyncio.get_running_loop()
+        adapter = _ServerWsAdapter(ws, loop)
+        state.is_connected = True
+        state.active_ws = adapter
+        state.server_url = f"listen://{LISTEN_HOST}:{LISTEN_PORT}"
+        state.last_heartbeat = time.time()
+
+        try:
+            await ws.send(json.dumps(_make_register_payload()))
+            _start_heartbeat_thread(adapter)
+            agent_log("[Server Mode] Head connected and worker registered.")
+
+            async for message in ws:
+                _dispatch_incoming_message(adapter, message)
+        except Exception as e:
+            agent_log(f"[Server Mode] Connection ended: {e}")
+        finally:
+            if state.active_ws is adapter:
+                state.is_connected = False
+                state.active_ws = None
+            with pending_rpc_lock:
+                for q in pending_rpcs.values():
+                    try:
+                        q.put_nowait({"statusCode": 503, "body": {"error": "Head disconnected"}})
+                    except Exception:
+                        pass
+
+    async def run_ws_server():
+        async with websockets.serve(handle_head, LISTEN_HOST, LISTEN_PORT, max_size=64 * 1024 * 1024):
+            await asyncio.Future()
+
+    while not state.evicted:
+        try:
+            asyncio.run(run_ws_server())
+        except Exception as e:
+            agent_log(f"[Server Mode] Server error: {e}")
+            time.sleep(3)
+
+
 def start_agent():
-    while True:
+    if AGENT_MODE == "server":
+        _start_server_mode()
+        return
+
+    while not state.evicted:
         try:
             if not state.server_url or state.retry_count >= 10:
                 state.server_url = connect_host()
@@ -721,41 +1003,7 @@ def start_agent():
             agent_log(f"[Attempt {state.retry_count + 1}/10] Connecting to {state.server_url}...")
 
             def on_message(ws, message):
-                try:
-                    data = json.loads(message)
-                    msg_type = data.get("type")
-                    if msg_type == "auth_error":
-                        agent_log(f"Authentication rejected: {data.get('message')}")
-                        ws.close()
-                        return
-                    if msg_type == "interrupt":
-                        agent_log("Interrupt received!")
-                        import ctypes
-
-                        res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                            ctypes.c_long(TASK_THREAD_ID), ctypes.py_object(KeyboardInterrupt)
-                        )
-                        if res != 1:
-                            ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                                ctypes.c_long(TASK_THREAD_ID), 0
-                            )
-                        return
-                    if msg_type == "cf_rpc_result":
-                        req_id = data.get("requestId")
-                        with pending_rpc_lock:
-                            q = pending_rpcs.get(req_id)
-                        if q is not None:
-                            q.put(data)
-                        return
-                    if msg_type == "execute" and (data.get("payload") or {}).get("mode") in (
-                        "callable",
-                        "map_chunk",
-                    ):
-                        _handle_distributed_task(ws, data)
-                        return
-                    task_queue.put(data)
-                except Exception as e:
-                    agent_log(f"Error queueing message: {e}")
+                _dispatch_incoming_message(ws, message)
 
             def on_error(ws, error):
                 agent_log(f"WebSocket error: {error}")
@@ -775,36 +1023,11 @@ def start_agent():
                 state.is_connected = True
                 state.active_ws = ws
                 state.retry_count = 0
+                state.last_heartbeat = time.time()
                 agent_log("Connected to server.")
 
-                ws_send_json(
-                    ws,
-                    {
-                        "type": "register",
-                        "nodeId": NODE_ID,
-                        "nodeName": NODE_NAME,
-                        "role": "worker",
-                        "token": CLUSTER_TOKEN,
-                        "maxConcurrent": MAX_CONCURRENT_TASKS,
-                        "specs": get_system_info(),
-                    },
-                )
-
-                def send_heartbeat():
-                    beat_count = 0
-                    while state.is_connected:
-                        try:
-                            beat_count += 1
-                            payload = {"type": "heartbeat", "nodeId": NODE_ID}
-                            if beat_count % 3 == 0:
-                                payload["specs"] = get_system_info()
-                            ws_send_json(ws, payload)
-                            state.last_heartbeat = time.time()
-                        except Exception:
-                            break
-                        time.sleep(5)
-
-                threading.Thread(target=send_heartbeat, daemon=True).start()
+                ws_send_json(ws, _make_register_payload())
+                _start_heartbeat_thread(ws)
 
             ws = websocket.WebSocketApp(
                 state.server_url,
@@ -818,7 +1041,7 @@ def start_agent():
             agent_log(f"Agent error: {e}")
 
         state.retry_count += 1
-        time.sleep(3)
+        time.sleep(min(15, 2 + state.retry_count))
 
 
 @app.route("/")
@@ -864,7 +1087,17 @@ def dashboard():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "node_id": NODE_ID, "connected": state.is_connected})
+    return jsonify(
+        {
+            "status": "evicted" if state.evicted else "ok",
+            "node_id": NODE_ID,
+            "mode": AGENT_MODE,
+            "connected": state.is_connected,
+            "evicted": state.evicted,
+            "heal_count": state.heal_count,
+            "uptime_s": round(time.time() - STARTED_AT, 1),
+        }
+    )
 
 
 @app.route("/status")
@@ -873,10 +1106,17 @@ def get_status():
         {
             "node_id": NODE_ID,
             "node_name": NODE_NAME,
+            "mode": AGENT_MODE,
+            "origin": NODE_ORIGIN,
             "is_connected": state.is_connected,
             "server_url": state.server_url,
             "last_heartbeat": state.last_heartbeat,
             "max_concurrent": MAX_CONCURRENT_TASKS,
+            "evicted": state.evicted,
+            "evict_reason": state.evict_reason,
+            "heal_count": state.heal_count,
+            "last_heal_reason": state.last_heal_reason,
+            "uptime_s": round(time.time() - STARTED_AT, 1),
         }
     )
 
@@ -886,9 +1126,14 @@ def get_specs():
     return jsonify(get_system_info())
 
 
-if __name__ == "__main__":
+def main():
     threading.Thread(target=process_queue_tasks, daemon=True).start()
     threading.Thread(target=start_agent, daemon=True).start()
+    threading.Thread(target=_self_heal_loop, daemon=True).start()
 
     port = int(os.getenv("PORT", 5000))
     serve(app, host="0.0.0.0", port=port)
+
+
+if __name__ == "__main__":
+    main()

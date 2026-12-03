@@ -42,6 +42,8 @@ interface WorkerNode {
   nodeId: string;
   nodeName: string;
   role: 'worker' | 'notebook';
+  origin: 'lan' | 'cloud';
+  cloudId?: string;
   ip: string;
   lastSeen: number;
   specs: any;
@@ -65,6 +67,8 @@ const nodes: Record<string, WorkerNode> = {};
 const browsers = new Set<WebSocket>();
 const globalImports = new Set<string>(store.getImports());
 const pendingTasks = new Map<string, PendingTask>();
+const cloudReconnectTimers = new Map<string, NodeJS.Timeout>();
+const activeCloudSockets = new Map<string, WebSocket>();
 
 function authMiddleware(req: Request, res: Response, next: NextFunction) {
   if (!CLUSTER_TOKEN) {
@@ -104,30 +108,43 @@ function broadcastToBrowsers(payload: unknown) {
   }
 }
 
-function getWorkerNodes(excludeIds = new Set<string>()): WorkerNode[] {
+function getNodeGpus(node: WorkerNode): Array<{ name?: string; memoryTotalMB?: number; memoryFreeMB?: number }> {
+  const gpus = node.liveSpecsResult?.GPU || node.specs?.GPU;
+  return Array.isArray(gpus) ? gpus : [];
+}
+
+function getWorkerNodes(excludeIds = new Set<string>(), requireGpu = false): WorkerNode[] {
   return Object.values(nodes).filter(
     (n) =>
       n.role === 'worker' &&
       n.ws.readyState === WebSocket.OPEN &&
-      !excludeIds.has(n.nodeId)
+      !excludeIds.has(n.nodeId) &&
+      (!requireGpu || getNodeGpus(n).length > 0)
   );
 }
 
-function scoreWorker(node: WorkerNode): number {
+function scoreWorker(node: WorkerNode, requireGpu = false): number {
   const active = node.activeTasks.size;
   const capacityPenalty = active >= node.maxConcurrent ? 10000 : active * 100;
   const ramFreeGb = (node.specs?.RAM?.free || 0) / (1024 ** 3);
   const cpuLoad = typeof node.specs?.CPU?.loadPercent === 'number' ? node.specs.CPU.loadPercent : 25;
   const cores = node.specs?.CPU?.physicalCores || node.specs?.CPU?.cores || 1;
+  const gpus = getNodeGpus(node);
+
+  if (requireGpu) {
+    if (gpus.length === 0) return -1e9;
+    const freeVramGb = gpus.reduce((sum, g) => sum + ((g.memoryFreeMB || 0) / 1024), 0);
+    return gpus.length * 50 + freeVramGb * 20 + ramFreeGb * 2 - cpuLoad * 0.05 - capacityPenalty;
+  }
 
   // Higher score = better candidate
-  return ramFreeGb * 6 + cores * 3 - cpuLoad * 0.05 - capacityPenalty;
+  return ramFreeGb * 6 + cores * 3 + gpus.length * 4 - cpuLoad * 0.05 - capacityPenalty;
 }
 
-function selectBestWorker(excludeIds = new Set<string>()): WorkerNode | null {
-  const candidates = getWorkerNodes(excludeIds);
+function selectBestWorker(excludeIds = new Set<string>(), requireGpu = false): WorkerNode | null {
+  const candidates = getWorkerNodes(excludeIds, requireGpu);
   if (candidates.length === 0) return null;
-  candidates.sort((a, b) => scoreWorker(b) - scoreWorker(a));
+  candidates.sort((a, b) => scoreWorker(b, requireGpu) - scoreWorker(a, requireGpu));
   return candidates[0] || null;
 }
 
@@ -257,6 +274,8 @@ app.get('/available', authMiddleware, async (_req: Request, res: Response) => {
       nodeId: node.nodeId,
       nodeName: node.nodeName,
       ip: node.ip,
+      origin: node.origin || 'lan',
+      cloudId: node.cloudId || null,
       lastSeen: node.lastSeen,
       activeTasks: node.activeTasks.size,
       maxConcurrent: node.maxConcurrent,
@@ -276,6 +295,8 @@ function buildAvailableWorkersSnapshot() {
     nodeId: node.nodeId,
     nodeName: node.nodeName,
     ip: node.ip,
+    origin: node.origin || 'lan',
+    cloudId: node.cloudId || null,
     lastSeen: node.lastSeen,
     activeTasks: node.activeTasks.size,
     maxConcurrent: node.maxConcurrent,
@@ -290,18 +311,20 @@ async function executeSingleRequest(params: {
   taskId?: string;
   payload: any;
   timeoutMs?: number;
+  requireGpu?: boolean;
 }) {
-  const { type = 'execute', nodeId = 'auto', taskId, payload, timeoutMs } = params;
+  const { type = 'execute', nodeId = 'auto', taskId, payload, timeoutMs, requireGpu = false } = params;
   const effectiveTaskId =
     taskId || 'task-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
   const effectiveTimeout = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : 300000;
+  const needsGpu = Boolean(requireGpu) || nodeId === 'auto-gpu';
 
-  if (nodeId === 'auto') {
+  if (nodeId === 'auto' || nodeId === 'auto-gpu') {
     const tried = new Set<string>();
     let lastError: Error | null = null;
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const candidate = selectBestWorker(tried);
+      const candidate = selectBestWorker(tried, needsGpu);
       if (!candidate) break;
       tried.add(candidate.nodeId);
 
@@ -328,7 +351,14 @@ async function executeSingleRequest(params: {
     }
 
     if (tried.size === 0) {
-      return { statusCode: 503, body: { error: 'No worker agents connected to cluster' } };
+      return {
+        statusCode: 503,
+        body: {
+          error: needsGpu
+            ? 'No GPU worker nodes connected to cluster'
+            : 'No worker agents connected to cluster',
+        },
+      };
     }
     return {
       statusCode: 500,
@@ -357,21 +387,27 @@ async function executeSingleRequest(params: {
 
 async function executeBatchRequest(params: {
   batchId?: string;
-  tasks: Array<{ taskId?: string; type?: string; payload: any; targetNodeId?: string }>;
+  tasks: Array<{ taskId?: string; type?: string; payload: any; targetNodeId?: string; requireGpu?: boolean }>;
   maxRetries?: number;
   timeoutMs?: number;
+  requireGpu?: boolean;
 }) {
-  const { batchId, tasks, maxRetries = 2, timeoutMs = 300000 } = params;
+  const { batchId, tasks, maxRetries = 2, timeoutMs = 300000, requireGpu = false } = params;
 
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return { statusCode: 400, body: { error: 'tasks array is required and must not be empty' } };
   }
 
-  const workersSnapshot = getWorkerNodes();
+  const anyNeedsGpu = Boolean(requireGpu) || tasks.some((t) => Boolean(t.requireGpu) || t.targetNodeId === 'auto-gpu');
+  const workersSnapshot = getWorkerNodes(new Set(), anyNeedsGpu && tasks.every((t) => Boolean(t.requireGpu || requireGpu || t.targetNodeId === 'auto-gpu')));
   if (workersSnapshot.length === 0) {
     return {
       statusCode: 503,
-      body: { error: 'No worker containers connected to distribute work' },
+      body: {
+        error: anyNeedsGpu
+          ? 'No GPU worker nodes connected to distribute work'
+          : 'No worker containers connected to distribute work',
+      },
     };
   }
 
@@ -389,21 +425,22 @@ async function executeBatchRequest(params: {
     const taskId =
       spec.taskId || `dist-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`;
     const failedNodes = new Set<string>();
+    const taskNeedsGpu = Boolean(spec.requireGpu || requireGpu || spec.targetNodeId === 'auto-gpu');
     let lastErr = 'Unknown error';
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       let target: WorkerNode | null = null;
-      if (spec.targetNodeId && spec.targetNodeId !== 'auto' && attempt === 0) {
+      if (spec.targetNodeId && spec.targetNodeId !== 'auto' && spec.targetNodeId !== 'auto-gpu' && attempt === 0) {
         target = nodes[spec.targetNodeId] || null;
       } else {
-        target = selectBestWorker(failedNodes);
+        target = selectBestWorker(failedNodes, taskNeedsGpu);
         if (!target) {
-          target = selectBestWorker();
+          target = selectBestWorker(new Set(), taskNeedsGpu);
         }
       }
 
       if (!target) {
-        lastErr = 'No available worker agents';
+        lastErr = taskNeedsGpu ? 'No available GPU worker agents' : 'No available worker agents';
         break;
       }
 
@@ -710,20 +747,365 @@ app.delete('/vars/clear', authMiddleware, (_req: Request, res: Response) => {
   }
 });
 
-// ── WebSocket Lifecycle ──────────────────────────────────────────────────────
-wss.on('connection', (ws, req) => {
-  const remoteIp =
-    (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
-    req.socket.remoteAddress ||
-    'unknown';
+// ── Cluster Device Removal, Blocking & Cloud Server Management ───────────────
+function clearCloudReconnect(cloudId: string) {
+  const timer = cloudReconnectTimers.get(cloudId);
+  if (timer) {
+    clearTimeout(timer);
+    cloudReconnectTimers.delete(cloudId);
+  }
+}
+
+function rejectActiveTasksForNode(nodeId: string, errorCode: string) {
+  const node = nodes[nodeId];
+  if (!node) return;
+  for (const taskId of node.activeTasks) {
+    const pending = pendingTasks.get(taskId);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingTasks.delete(taskId);
+      pending.reject(new Error(`${errorCode}:${nodeId}`));
+    }
+  }
+}
+
+function evictAndRemoveNode(
+  nodeId: string,
+  options: { block?: boolean; reason?: string; removeCloudConfig?: boolean } = {}
+): { found: boolean; nodeName?: string; origin?: string } {
+  const node = nodes[nodeId];
+  const reason = options.reason || 'Removed from cluster by Head';
+
+  if (options.block) {
+    store.blockNode(nodeId, node?.nodeName || nodeId, reason);
+  }
+
+  if (!node) {
+    return { found: false };
+  }
+
+  const { nodeName, origin, cloudId, ws } = node;
+  rejectActiveTasksForNode(nodeId, 'NODE_REMOVED');
+
+  if (cloudId) {
+    clearCloudReconnect(cloudId);
+    activeCloudSockets.delete(cloudId);
+    if (options.removeCloudConfig !== false) {
+      store.deleteCloudNode(cloudId);
+    } else {
+      store.updateCloudNodeState(cloudId, { status: 'disconnected', lastError: reason });
+    }
+  }
+
+  delete nodes[nodeId];
+
+  try {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'evict', reason }));
+      ws.close(4003, reason);
+    } else {
+      ws.terminate();
+    }
+  } catch {
+    // ignore socket teardown errors
+  }
+
+  broadcastToBrowsers({ type: 'cluster_updated', reason: 'node_removed', nodeId, nodeName });
+  console.log(`Evicted node [${origin}]: ${nodeId} (${nodeName}) - ${reason}`);
+  return { found: true, nodeName, origin };
+}
+
+function normalizeWsUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.startsWith('https://')) return trimmed.replace('https://', 'wss://');
+  if (trimmed.startsWith('http://')) return trimmed.replace('http://', 'ws://');
+  if (!trimmed.startsWith('ws://') && !trimmed.startsWith('wss://')) {
+    return `ws://${trimmed}`;
+  }
+  return trimmed;
+}
+
+function scheduleCloudReconnect(cloudId: string, delayMs = 5000) {
+  clearCloudReconnect(cloudId);
+  const record = store.getCloudNode(cloudId);
+  if (!record) return;
+  const timer = setTimeout(() => {
+    cloudReconnectTimers.delete(cloudId);
+    const latest = store.getCloudNode(cloudId);
+    if (latest) {
+      connectCloudNode(latest);
+    }
+  }, delayMs);
+  cloudReconnectTimers.set(cloudId, timer);
+}
+
+function connectCloudNode(record: {
+  id: string;
+  label: string;
+  wsUrl: string;
+  token: string;
+}) {
+  clearCloudReconnect(record.id);
+  const existing = activeCloudSockets.get(record.id);
+  if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
+    return existing;
+  }
+
+  store.updateCloudNodeState(record.id, { status: 'connecting', lastError: null });
+  let parsedHost = record.wsUrl;
+  try {
+    parsedHost = new URL(record.wsUrl).hostname;
+  } catch {
+    // keep raw string
+  }
+
+  const headers: Record<string, string> = {};
+  if (record.token) {
+    headers['X-CF-Token'] = record.token;
+  }
+
+  const ws = new WebSocket(record.wsUrl, { headers });
+  activeCloudSockets.set(record.id, ws);
+
+  attachSocketHandlers(ws, parsedHost, {
+    origin: 'cloud',
+    cloudId: record.id,
+    defaultLabel: record.label,
+    expectedToken: record.token || CLUSTER_TOKEN,
+  });
+
+  ws.on('error', (err) => {
+    const msg = String(err?.message || err);
+    console.warn(`Cloud worker [${record.label}] WS error: ${msg}`);
+    store.updateCloudNodeState(record.id, { status: 'error', lastError: msg });
+  });
+
+  return ws;
+}
+
+async function addAndConnectSingleCloudNode(input: { label?: string; wsUrl: string; token?: string }) {
+  const normalizedUrl = normalizeWsUrl(input.wsUrl);
+  const parsed = new URL(normalizedUrl);
+  const id = 'cloud-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+  const cleanLabel = (typeof input.label === 'string' && input.label.trim()) ? input.label.trim() : parsed.host;
+  const cleanToken = typeof input.token === 'string' ? input.token.trim() : '';
+
+  store.upsertCloudNode({
+    id,
+    label: cleanLabel,
+    wsUrl: normalizedUrl,
+    token: cleanToken,
+    status: 'connecting',
+  });
+
+  connectCloudNode({ id, label: cleanLabel, wsUrl: normalizedUrl, token: cleanToken });
+
+  const deadline = Date.now() + 3500;
+  while (Date.now() < deadline) {
+    const liveNode = Object.values(nodes).find((n) => n.cloudId === id && n.ws.readyState === WebSocket.OPEN);
+    if (liveNode) {
+      return {
+        status: 'success' as const,
+        cloudNode: {
+          id,
+          label: cleanLabel,
+          wsUrl: normalizedUrl,
+          nodeId: liveNode.nodeId,
+          connected: true,
+        },
+      };
+    }
+    const saved = store.getCloudNode(id);
+    if (saved && saved.status === 'error') {
+      return {
+        status: 'error' as const,
+        error: saved.lastError || 'Failed to connect to cloud worker',
+        cloudNode: { id, label: cleanLabel, wsUrl: normalizedUrl, connected: false },
+      };
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+
+  return {
+    status: 'pending' as const,
+    cloudNode: { id, label: cleanLabel, wsUrl: normalizedUrl, connected: false },
+  };
+}
+
+app.get('/cloud-nodes', authMiddleware, (_req: Request, res: Response) => {
+  try {
+    const saved = store.getCloudNodes().map((c) => {
+      const liveNode = c.nodeId ? nodes[c.nodeId] : Object.values(nodes).find((n) => n.cloudId === c.id);
+      const isLive = Boolean(liveNode && liveNode.ws.readyState === WebSocket.OPEN);
+      return {
+        id: c.id,
+        label: c.label,
+        wsUrl: c.wsUrl,
+        nodeId: liveNode?.nodeId || c.nodeId,
+        status: isLive ? 'connected' : c.status,
+        lastError: isLive ? null : c.lastError,
+        hasToken: Boolean(c.token),
+        createdAt: c.createdAt,
+      };
+    });
+    res.json({ status: 'success', cloudNodes: saved });
+  } catch (err) {
+    console.error('/cloud-nodes GET error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.post('/cloud-nodes', authMiddleware, async (req: Request, res: Response) => {
+  try {
+    const { label, wsUrl, token } = req.body || {};
+    if (!wsUrl || typeof wsUrl !== 'string' || !wsUrl.trim()) {
+      res.status(400).json({ error: 'wsUrl is required (e.g. ws://cloud-ip:8765)' });
+      return;
+    }
+
+    let out;
+    try {
+      out = await addAndConnectSingleCloudNode({ label, wsUrl, token });
+    } catch {
+      res.status(400).json({ error: `Invalid WebSocket URL: ${wsUrl}` });
+      return;
+    }
+
+    if (out.status === 'error') {
+      res.status(502).json(out);
+      return;
+    }
+    res.status(out.status === 'pending' ? 202 : 200).json(out);
+  } catch (err) {
+    console.error('/cloud-nodes POST error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.post('/cloud-nodes/batch', authMiddleware, async (req: Request, res: Response) => {
+  try {
+    const { urls, token, labelPrefix } = req.body || {};
+    if (!Array.isArray(urls) || urls.length === 0) {
+      res.status(400).json({ error: 'urls array is required and must not be empty' });
+      return;
+    }
+
+    const cleaned = urls
+      .map((u: unknown) => (typeof u === 'string' ? u.trim() : ''))
+      .filter((u: string) => u.length > 0);
+
+    const results = await Promise.all(
+      cleaned.map(async (rawUrl: string, idx: number) => {
+        const label = labelPrefix ? `${String(labelPrefix).trim()}-${idx + 1}` : undefined;
+        try {
+          return await addAndConnectSingleCloudNode({ label, wsUrl: rawUrl, token });
+        } catch {
+          return { status: 'error', error: `Invalid WebSocket URL: ${rawUrl}`, cloudNode: { wsUrl: rawUrl, connected: false } };
+        }
+      })
+    );
+
+    res.json({ status: 'success', results });
+  } catch (err) {
+    console.error('/cloud-nodes/batch POST error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.delete('/cloud-nodes/:id', authMiddleware, (req: Request<{ id: string }>, res: Response) => {
+  try {
+    const { id } = req.params;
+    clearCloudReconnect(id);
+    const liveNode = Object.values(nodes).find((n) => n.cloudId === id);
+    if (liveNode) {
+      evictAndRemoveNode(liveNode.nodeId, { reason: 'Cloud server removed by Head', removeCloudConfig: true });
+    } else {
+      const sock = activeCloudSockets.get(id);
+      activeCloudSockets.delete(id);
+      if (sock) {
+        try {
+          sock.close(4003, 'Cloud server removed by Head');
+        } catch {
+          sock.terminate();
+        }
+      }
+      store.deleteCloudNode(id);
+      broadcastToBrowsers({ type: 'cluster_updated', reason: 'cloud_removed', cloudId: id });
+    }
+    res.json({ status: 'success', id });
+  } catch (err) {
+    console.error('/cloud-nodes DELETE error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.post('/nodes/:nodeId/remove', authMiddleware, (req: Request<{ nodeId: string }>, res: Response) => {
+  try {
+    const { nodeId } = req.params;
+    const { block = false, reason } = req.body || {};
+    const out = evictAndRemoveNode(nodeId, {
+      block: Boolean(block),
+      reason: typeof reason === 'string' && reason.trim() ? reason.trim() : 'Removed from cluster by Head',
+      removeCloudConfig: true,
+    });
+    if (!out.found && !block) {
+      res.status(404).json({ error: `Node not found: ${nodeId}` });
+      return;
+    }
+    res.json({
+      status: 'success',
+      nodeId,
+      blocked: Boolean(block),
+      nodeName: out.nodeName || nodeId,
+    });
+  } catch (err) {
+    console.error('/nodes/:nodeId/remove error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.get('/nodes/blocked', authMiddleware, (_req: Request, res: Response) => {
+  try {
+    res.json({ status: 'success', blocked: store.getBlockedNodes() });
+  } catch (err) {
+    console.error('/nodes/blocked error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.post('/nodes/:nodeId/unblock', authMiddleware, (req: Request<{ nodeId: string }>, res: Response) => {
+  try {
+    const { nodeId } = req.params;
+    const removed = store.unblockNode(nodeId);
+    broadcastToBrowsers({ type: 'cluster_updated', reason: 'node_unblocked', nodeId });
+    res.json({ status: 'success', nodeId, unblocked: removed });
+  } catch (err) {
+    console.error('/nodes/:nodeId/unblock error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// ── WebSocket Lifecycle (Inbound LAN + Outbound Cloud) ───────────────────────
+function attachSocketHandlers(
+  ws: WebSocket,
+  remoteIp: string,
+  opts: {
+    origin?: 'lan' | 'cloud';
+    cloudId?: string;
+    defaultLabel?: string;
+    expectedToken?: string;
+  } = {}
+) {
+  const origin: 'lan' | 'cloud' = opts.origin || 'lan';
+  const expectedToken = opts.expectedToken !== undefined ? opts.expectedToken : CLUSTER_TOKEN;
 
   ws.on('message', async (msg) => {
     try {
       const data = JSON.parse(msg.toString());
 
       if (data.type === 'register' || data.type === 'register_browser') {
-        if (CLUSTER_TOKEN && data.token !== CLUSTER_TOKEN) {
-          ws.send(JSON.stringify({ type: 'auth_error', message: 'Invalid cluster token' }));
+        if (expectedToken && data.token !== expectedToken) {
+          ws.send(JSON.stringify({ type: 'auth_error', code: 'invalid_token', message: 'Invalid cluster token' }));
           ws.close(4001, 'Unauthorized');
           return;
         }
@@ -733,24 +1115,58 @@ wss.on('connection', (ws, req) => {
         const role: 'worker' | 'notebook' =
           data.role === 'notebook' || data.nodeId === 'notebook-engine' ? 'notebook' : 'worker';
 
+        if (role === 'worker' && store.isNodeBlocked(data.nodeId)) {
+          ws.send(
+            JSON.stringify({
+              type: 'auth_error',
+              code: 'node_blocked',
+              message: 'Device is blocked by Head coordinator',
+            })
+          );
+          ws.close(4003, 'Blocked by Head');
+          return;
+        }
+
+        const nodeOrigin: 'lan' | 'cloud' =
+          origin === 'cloud' || data.origin === 'cloud' ? 'cloud' : 'lan';
+
         nodes[data.nodeId] = {
           ws,
           nodeId: data.nodeId,
-          nodeName: data.nodeName || data.nodeId,
+          nodeName: data.nodeName || opts.defaultLabel || data.nodeId,
           role,
+          origin: nodeOrigin,
+          cloudId: opts.cloudId,
           ip: remoteIp,
           lastSeen: Date.now(),
           specs: data.specs || null,
           activeTasks: new Set<string>(),
           maxConcurrent: Math.max(1, Number(data.maxConcurrent || 2)),
         };
-        console.log(`Node registered [${role}]: ${data.nodeId} (${nodes[data.nodeId]!.nodeName}) @ ${remoteIp}`);
+
+        if (opts.cloudId) {
+          store.updateCloudNodeState(opts.cloudId, {
+            nodeId: data.nodeId,
+            status: 'connected',
+            lastError: null,
+          });
+        }
+
+        console.log(
+          `Node registered [${role}/${nodeOrigin}]: ${data.nodeId} (${nodes[data.nodeId]!.nodeName}) @ ${remoteIp}`
+        );
 
         if (role === 'worker') {
           sendToNode(data.nodeId, {
             type: 'specs',
             taskId: 'get-specs-on-register',
             payload: null,
+          });
+          broadcastToBrowsers({
+            type: 'cluster_updated',
+            reason: 'node_registered',
+            nodeId: data.nodeId,
+            nodeName: nodes[data.nodeId]!.nodeName,
           });
         }
 
@@ -894,22 +1310,36 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => {
     browsers.delete(ws);
 
+    if (opts.cloudId) {
+      if (activeCloudSockets.get(opts.cloudId) === ws) {
+        activeCloudSockets.delete(opts.cloudId);
+      }
+      if (store.getCloudNode(opts.cloudId)) {
+        store.updateCloudNodeState(opts.cloudId, { status: 'disconnected' });
+        scheduleCloudReconnect(opts.cloudId, 5000);
+      }
+    }
+
     for (const id in nodes) {
       if (nodes[id]?.ws === ws) {
-        const disconnectedNode = nodes[id]!;
-        for (const taskId of disconnectedNode.activeTasks) {
-          const pending = pendingTasks.get(taskId);
-          if (pending) {
-            clearTimeout(pending.timer);
-            pendingTasks.delete(taskId);
-            pending.reject(new Error(`NODE_DISCONNECTED:${id}`));
-          }
-        }
+        const wasWorker = nodes[id]?.role === 'worker';
+        rejectActiveTasksForNode(id, 'NODE_DISCONNECTED');
         delete nodes[id];
         console.log('Removed node:', id);
+        if (wasWorker) {
+          broadcastToBrowsers({ type: 'cluster_updated', reason: 'node_disconnected', nodeId: id });
+        }
       }
     }
   });
+}
+
+wss.on('connection', (ws, req) => {
+  const remoteIp =
+    (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+    req.socket.remoteAddress ||
+    'unknown';
+  attachSocketHandlers(ws, remoteIp, { origin: 'lan' });
 });
 
 // ── Optional LAN UDP Discovery Responder ─────────────────────────────────────
@@ -987,6 +1417,11 @@ async function startServer() {
     console.log(`CommServer internal API listening on 0.0.0.0:${PORT}`);
   });
   startSinglePortGateway();
+
+  // Reconnect any saved cloud server workers on startup
+  for (const cloudRecord of store.getCloudNodes()) {
+    connectCloudNode(cloudRecord);
+  }
 }
 
 process.on('SIGINT', () => {
