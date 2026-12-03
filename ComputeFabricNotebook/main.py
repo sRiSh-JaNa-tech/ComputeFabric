@@ -109,12 +109,24 @@ def _serialize(val):
         import numpy as np
 
         if isinstance(val, np.ndarray):
-            return {
-                "__cf_type__": "ndarray",
-                "__cf_data__": val.tolist(),
-                "__cf_dtype__": str(val.dtype),
-                "__cf_shape__": list(val.shape),
-            }
+            if val.dtype != object:
+                return {
+                    "__cf_type__": "ndarray",
+                    "__cf_data__": val.tolist(),
+                    "__cf_dtype__": str(val.dtype),
+                    "__cf_shape__": list(val.shape),
+                }
+            data_list = val.tolist()
+            try:
+                json.dumps(data_list)
+                return {
+                    "__cf_type__": "ndarray",
+                    "__cf_data__": data_list,
+                    "__cf_dtype__": str(val.dtype),
+                    "__cf_shape__": list(val.shape),
+                }
+            except (TypeError, ValueError):
+                pass
         if isinstance(val, (np.integer, np.floating)):
             return val.item()
     except Exception:

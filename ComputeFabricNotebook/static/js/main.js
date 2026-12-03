@@ -125,7 +125,7 @@ function setupFilenameInput() {
 
     const commit = () => {
         let name = input.value.trim() || 'Untitled.ipynb';
-        if (!name.toLowerCase().endsWith('.ipynb')) {
+        if (!name.toLowerCase().endsWith('.ipynb') && !name.toLowerCase().endsWith('.py')) {
             name += '.ipynb';
         }
         currentFilename = name;
@@ -343,11 +343,21 @@ function addCell(index = -1, type = 'code', content = '', restoreState = null) {
     if (initialAgent) {
         const sel = document.getElementById(`agent-select-${id}`);
         if (sel) {
-            const agentAvailable = initialAgent === 'current' ||
-                initialAgent === 'auto' ||
-                availableAgents.some(a => a.nodeId === initialAgent);
+            let resolvedAgent = initialAgent;
+            if (initialAgent !== 'current' && initialAgent !== 'auto') {
+                const exact = availableAgents.find(a => a.nodeId === initialAgent);
+                if (!exact) {
+                    const desiredName = restoreState?.targetNodeName || initialAgent.replace(/-[a-z0-9]{6}$/, '');
+                    const byName = availableAgents.find(a => a.nodeName === desiredName);
+                    if (byName) resolvedAgent = byName.nodeId;
+                }
+            }
+            const agentAvailable = resolvedAgent === 'current' ||
+                resolvedAgent === 'auto' ||
+                availableAgents.some(a => a.nodeId === resolvedAgent);
             if (agentAvailable) {
-                sel.value = initialAgent;
+                sel.value = resolvedAgent;
+                cellState.lastAgent = resolvedAgent;
             } else {
                 sel.value = 'current';
                 cellState.lastAgent = 'current';
@@ -1292,7 +1302,7 @@ function setupKeyboardShortcuts() {
     document.addEventListener('keydown', (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === 's') {
             e.preventDefault();
-            downloadIpynb();
+            saveNotebook();
         }
         if ((e.ctrlKey || e.metaKey) && e.key === '.') {
             e.preventDefault();
@@ -1627,6 +1637,278 @@ function renderOutputs(id, data, executionCount) {
     }
 }
 
+function getCellTargetValue(cell) {
+    const sel = document.getElementById(`agent-select-${cell.id}`);
+    return (sel && sel.value) || cell.lastAgent || 'current';
+}
+
+function getTargetDisplayLabel(target, selEl = null) {
+    if (target === 'current') return 'Local Kernel';
+    if (target === 'auto') return 'Auto (Cluster)';
+    const matched = availableAgents.find(a => a.nodeId === target);
+    if (matched) {
+        return matched.nodeName ? `Worker: ${matched.nodeName} (${matched.nodeId})` : `Worker: ${matched.nodeId}`;
+    }
+    if (selEl) {
+        const opt = Array.from(selEl.options).find(o => o.value === target);
+        if (opt) return opt.textContent;
+    }
+    return `Worker: ${target}`;
+}
+
+function getAgentSpecsSummary(agent) {
+    if (!agent || !agent.specs) return null;
+    const cpu = agent.specs.CPU || {};
+    const ram = agent.specs.RAM || {};
+    const cores = cpu.physicalCores || cpu.cores || null;
+    const ramTotalGB = ram.total ? Number((ram.total / (1024 ** 3)).toFixed(2)) : null;
+    return {
+        nodeId: agent.nodeId,
+        nodeName: agent.nodeName || agent.nodeId,
+        cores,
+        ramTotalGB,
+        maxConcurrent: agent.maxConcurrent ?? 1,
+        ip: agent.ip || null
+    };
+}
+
+function getCellConfiguration(cell, index) {
+    const sel = document.getElementById(`agent-select-${cell.id}`);
+    const target = cell.type === 'code' ? getCellTargetValue(cell) : null;
+    const config = {
+        index: index + 1,
+        id: cell.id,
+        type: cell.type
+    };
+
+    if (cell.type === 'code') {
+        config.target = target;
+        config.targetLabel = getTargetDisplayLabel(target, sel);
+
+        const configuredAgent = availableAgents.find(a => a.nodeId === target);
+        if (configuredAgent) {
+            config.worker = getAgentSpecsSummary(configuredAgent);
+        }
+
+        if (cell.executionCount != null || cell.lastResult || cell.lastDurationMs != null) {
+            const executedId = cell.lastResult?.executedOn || null;
+            const executedName = cell.lastResult?.nodeName || executedId || (target === 'current' ? 'Local Kernel' : null);
+            config.lastRun = {
+                executionCount: cell.executionCount ?? null,
+                executedOn: executedName,
+                durationMs: cell.lastDurationMs != null ? Math.round(cell.lastDurationMs) : null
+            };
+            if (!config.worker && executedId) {
+                const ranAgent = availableAgents.find(a => a.nodeId === executedId || a.nodeName === executedName);
+                if (ranAgent) config.worker = getAgentSpecsSummary(ranAgent);
+            }
+        }
+    }
+
+    return config;
+}
+
+function formatCellConfigSummary(cfg) {
+    if (cfg.type !== 'code') {
+        return `type=${cfg.type}`;
+    }
+    const parts = [
+        `target=${cfg.target}`,
+        `label="${cfg.targetLabel}"`
+    ];
+    if (cfg.worker) {
+        if (cfg.worker.cores != null) parts.push(`cores=${cfg.worker.cores}`);
+        if (cfg.worker.ramTotalGB != null) parts.push(`ram=${cfg.worker.ramTotalGB}GB`);
+        if (cfg.worker.maxConcurrent != null) parts.push(`maxConcurrent=${cfg.worker.maxConcurrent}`);
+    }
+    if (cfg.lastRun) {
+        const runBits = [];
+        if (cfg.lastRun.executedOn) runBits.push(cfg.lastRun.executedOn);
+        if (cfg.lastRun.durationMs != null) runBits.push(`${cfg.lastRun.durationMs}ms`);
+        if (cfg.lastRun.executionCount != null) runBits.push(`In [${cfg.lastRun.executionCount}]`);
+        if (runBits.length > 0) parts.push(`lastRun=${runBits.join(', ')}`);
+    }
+    return parts.join(' | ');
+}
+
+function buildPythonExportContent() {
+    const lines = [
+        '# -*- coding: utf-8 -*-',
+        `"""ComputeFabric Python Export: ${currentFilename || 'Untitled.py'}"""`,
+        `# Exported: ${new Date().toISOString()}`
+    ];
+
+    if (availableAgents.length > 0) {
+        const clusterSummary = availableAgents.map(a => {
+            const s = getAgentSpecsSummary(a);
+            return `${s.nodeName} [id=${s.nodeId}, cores=${s.cores ?? '?'}, ram=${s.ramTotalGB ?? '?'}GB, maxConcurrent=${s.maxConcurrent}]`;
+        }).join('; ');
+        lines.push(`# Cluster Workers: ${clusterSummary}`);
+    } else {
+        lines.push('# Cluster Workers: none connected (Local Kernel only)');
+    }
+
+    lines.push('');
+
+    cells.forEach((c, idx) => {
+        const cfg = getCellConfiguration(c, idx);
+        const source = c.editor ? c.editor.getValue() : '';
+
+        if (c.type === 'code') {
+            lines.push(`# %% [cell ${cfg.index} | id=${cfg.id} | type=code]`);
+        } else {
+            lines.push(`# %% [${c.type}] [cell ${cfg.index} | id=${cfg.id}]`);
+        }
+        lines.push(`# Cell Configuration: ${formatCellConfigSummary(cfg)}`);
+        lines.push(`# cf:config ${JSON.stringify(cfg)}`);
+
+        if (c.type === 'code') {
+            lines.push(source);
+        } else {
+            const commented = source
+                .split('\n')
+                .map(line => (line.length > 0 ? `# ${line}` : '#'))
+                .join('\n');
+            lines.push(commented);
+        }
+        lines.push('');
+    });
+
+    return lines.join('\n');
+}
+
+function parsePythonExportContent(text) {
+    const rawLines = text.replace(/\r\n/g, '\n').split('\n');
+    const markerRegex = /^# %%(?:\s+\[(markdown|raw)\])?(?:\s+\[cell\s+\d+\s*\|\s*id=([^\s|\]]+)(?:\s*\|\s*type=(code|markdown|raw))?\])?/;
+    const parsedCells = [];
+    let current = null;
+
+    for (const line of rawLines) {
+        const markerMatch = line.match(markerRegex);
+        if (markerMatch) {
+            if (current) parsedCells.push(current);
+            const explicitType = markerMatch[1] || markerMatch[3] || 'code';
+            current = {
+                type: explicitType,
+                lastAgent: 'current',
+                executionCount: null,
+                bodyLines: []
+            };
+            continue;
+        }
+
+        if (!current) {
+            continue;
+        }
+
+        if (line.startsWith('# Cell Configuration:') && current.bodyLines.length === 0) {
+            continue;
+        }
+        if (line.startsWith('# cf:config ') && current.bodyLines.length === 0) {
+            try {
+                const cfg = JSON.parse(line.slice('# cf:config '.length));
+                if (cfg.type) current.type = cfg.type;
+                if (cfg.target) current.lastAgent = cfg.target;
+                if (cfg.worker && cfg.worker.nodeName) current.targetNodeName = cfg.worker.nodeName;
+                if (cfg.lastRun && cfg.lastRun.executionCount != null) {
+                    current.executionCount = cfg.lastRun.executionCount;
+                }
+            } catch {
+                // ignore malformed config comment
+            }
+            continue;
+        }
+
+        current.bodyLines.push(line);
+    }
+
+    if (current) parsedCells.push(current);
+
+    if (parsedCells.length === 0) {
+        return [{
+            type: 'code',
+            lastAgent: 'current',
+            executionCount: null,
+            source: text
+        }];
+    }
+
+    return parsedCells.map(cell => {
+        while (cell.bodyLines.length > 0 && cell.bodyLines[cell.bodyLines.length - 1] === '') {
+            cell.bodyLines.pop();
+        }
+        let bodyLines = cell.bodyLines;
+        if (cell.type !== 'code') {
+            bodyLines = bodyLines.map(l => (l.startsWith('# ') ? l.slice(2) : (l === '#' ? '' : l)));
+        }
+        return {
+            type: cell.type,
+            lastAgent: cell.lastAgent || 'current',
+            targetNodeName: cell.targetNodeName || null,
+            executionCount: cell.executionCount,
+            source: bodyLines.join('\n')
+        };
+    });
+}
+
+async function saveNotebook(isSaveAs = false) {
+    if (currentFilename && currentFilename.toLowerCase().endsWith('.py')) {
+        return downloadPython(isSaveAs);
+    }
+    return downloadIpynb(isSaveAs);
+}
+
+async function downloadPython(isSaveAs = false) {
+    const pyContent = buildPythonExportContent();
+    const baseName = (currentFilename || 'ComputeFabric').replace(/\.(ipynb|py)$/i, '');
+    const suggestedName = `${baseName}.py`;
+
+    try {
+        const canReuseHandle = !isSaveAs && currentFileHandle &&
+            typeof currentFileHandle.name === 'string' &&
+            currentFileHandle.name.toLowerCase().endsWith('.py');
+
+        if ('showSaveFilePicker' in window) {
+            let fileHandle = canReuseHandle ? currentFileHandle : null;
+            if (!fileHandle) {
+                fileHandle = await window.showSaveFilePicker({
+                    suggestedName,
+                    types: [{
+                        description: 'Python Script',
+                        accept: { 'text/x-python': ['.py'] }
+                    }]
+                });
+                currentFileHandle = fileHandle;
+                if (fileHandle.name) updateNotebookTitle(fileHandle.name);
+            }
+            const writable = await fileHandle.createWritable();
+            await writable.write(pyContent);
+            await writable.close();
+            markSaved();
+            logAction('Notebook exported with cell configurations to .py via FilePicker API.');
+            showToast('Python file saved with cell configurations', 'success');
+        } else {
+            const blob = new Blob([pyContent], { type: 'text/x-python;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = suggestedName;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+            markSaved();
+            logAction('Notebook exported with cell configurations to .py via standard download.');
+            showToast('Python file downloaded with cell configurations', 'success');
+        }
+    } catch (err) {
+        if (err.name !== 'AbortError') {
+            console.error(err);
+            showToast('Failed to save Python file', 'error');
+        }
+    }
+}
+
 async function downloadIpynb(isSaveAs = false) {
     const notebook = {
         cells: [],
@@ -1639,11 +1921,13 @@ async function downloadIpynb(isSaveAs = false) {
         nbformat_minor: 5
     };
 
-    cells.forEach(c => {
+    cells.forEach((c, idx) => {
+        const cfg = getCellConfiguration(c, idx);
         const cellData = {
             cell_type: c.type === 'code' ? 'code' : (c.type === 'raw' ? 'raw' : 'markdown'),
             metadata: {
-                computefabric_agent: c.lastAgent || 'current'
+                computefabric_agent: cfg.target || 'current',
+                computefabric_config: cfg
             },
             source: c.editor.getValue().split('\n').map((l, i, a) => l + (i < a.length - 1 ? '\n' : ''))
         };
@@ -1683,11 +1967,16 @@ async function downloadIpynb(isSaveAs = false) {
     });
 
     const jsonString = JSON.stringify(notebook, null, 2);
-    const suggestedName = currentFilename || 'ComputeFabric.ipynb';
+    const baseName = (currentFilename || 'ComputeFabric').replace(/\.(ipynb|py)$/i, '');
+    const suggestedName = `${baseName}.ipynb`;
 
     try {
+        const canReuseHandle = !isSaveAs && currentFileHandle &&
+            typeof currentFileHandle.name === 'string' &&
+            currentFileHandle.name.toLowerCase().endsWith('.ipynb');
+
         if ('showSaveFilePicker' in window) {
-            if (isSaveAs || !currentFileHandle) {
+            if (!canReuseHandle) {
                 currentFileHandle = await window.showSaveFilePicker({
                     suggestedName,
                     types: [{
@@ -1730,8 +2019,8 @@ async function processNotebookFile(file) {
         const reader = new FileReader();
         reader.onload = (event) => {
             try {
-                const notebook = JSON.parse(event.target.result);
-                if (!notebook.cells) throw new Error('Invalid notebook format');
+                const rawText = event.target.result;
+                const isPythonFile = file.name.toLowerCase().endsWith('.py');
 
                 document.getElementById('notebook-container').innerHTML = '';
                 cells = [];
@@ -1741,41 +2030,62 @@ async function processNotebookFile(file) {
                 selectedCells.clear();
                 lastSelectedCellId = null;
 
-                notebook.cells.forEach(c => {
-                    const type = c.cell_type === 'markdown' ? 'markdown' : (c.cell_type === 'raw' ? 'raw' : 'code');
-                    const source = Array.isArray(c.source) ? c.source.join('') : (c.source || '');
-                    const executionCount = c.execution_count || null;
-                    const lastAgent = (c.metadata && c.metadata.computefabric_agent) ? c.metadata.computefabric_agent : 'current';
+                if (isPythonFile) {
+                    const parsedCells = parsePythonExportContent(rawText);
+                    parsedCells.forEach(c => {
+                        const cellState = {
+                            id: `cell-${++cellCounter}`,
+                            type: c.type,
+                            content: c.source,
+                            executionCount: c.executionCount,
+                            lastAgent: c.lastAgent || 'current',
+                            targetNodeName: c.targetNodeName || null,
+                            lastResult: null
+                        };
+                        addCell(-1, c.type, c.source, cellState);
+                    });
+                } else {
+                    const notebook = JSON.parse(rawText);
+                    if (!notebook.cells) throw new Error('Invalid notebook format');
 
-                    const cellState = {
-                        id: `cell-${++cellCounter}`,
-                        type,
-                        content: source,
-                        executionCount,
-                        lastAgent,
-                        lastResult: null
-                    };
+                    notebook.cells.forEach(c => {
+                        const type = c.cell_type === 'markdown' ? 'markdown' : (c.cell_type === 'raw' ? 'raw' : 'code');
+                        const source = Array.isArray(c.source) ? c.source.join('') : (c.source || '');
+                        const executionCount = c.execution_count || null;
+                        const lastAgent = (c.metadata && (c.metadata.computefabric_agent || c.metadata.computefabric_config?.target))
+                            ? (c.metadata.computefabric_agent || c.metadata.computefabric_config.target)
+                            : 'current';
 
-                    if (type === 'code' && c.outputs && c.outputs.length > 0) {
-                        cellState.lastResult = { output: '', error: null, images: [] };
-                        c.outputs.forEach(out => {
-                            if (out.output_type === 'error') {
-                                cellState.lastResult.error = (out.traceback || []).join('\n') || out.evalue;
-                            } else if (out.output_type === 'stream') {
-                                cellState.lastResult.output += (Array.isArray(out.text) ? out.text.join('') : out.text);
-                            } else if (out.output_type === 'execute_result' || out.output_type === 'display_data') {
-                                if (out.data && out.data['image/png']) {
-                                    cellState.lastResult.images.push(out.data['image/png']);
+                        const cellState = {
+                            id: `cell-${++cellCounter}`,
+                            type,
+                            content: source,
+                            executionCount,
+                            lastAgent,
+                            lastResult: null
+                        };
+
+                        if (type === 'code' && c.outputs && c.outputs.length > 0) {
+                            cellState.lastResult = { output: '', error: null, images: [] };
+                            c.outputs.forEach(out => {
+                                if (out.output_type === 'error') {
+                                    cellState.lastResult.error = (out.traceback || []).join('\n') || out.evalue;
+                                } else if (out.output_type === 'stream') {
+                                    cellState.lastResult.output += (Array.isArray(out.text) ? out.text.join('') : out.text);
+                                } else if (out.output_type === 'execute_result' || out.output_type === 'display_data') {
+                                    if (out.data && out.data['image/png']) {
+                                        cellState.lastResult.images.push(out.data['image/png']);
+                                    }
+                                    if (out.data && out.data['text/plain']) {
+                                        cellState.lastResult.output += (Array.isArray(out.data['text/plain']) ? out.data['text/plain'].join('') : out.data['text/plain']) + '\n';
+                                    }
                                 }
-                                if (out.data && out.data['text/plain']) {
-                                    cellState.lastResult.output += (Array.isArray(out.data['text/plain']) ? out.data['text/plain'].join('') : out.data['text/plain']) + '\n';
-                                }
-                            }
-                        });
-                    }
+                            });
+                        }
 
-                    addCell(-1, type, source, cellState);
-                });
+                        addCell(-1, type, source, cellState);
+                    });
+                }
 
                 if (cells.length === 0) addCell();
 
@@ -1807,8 +2117,11 @@ async function openNotebook() {
         if ('showOpenFilePicker' in window) {
             const [fileHandle] = await window.showOpenFilePicker({
                 types: [{
-                    description: 'Jupyter Notebook',
-                    accept: { 'application/x-ipynb+json': ['.ipynb'] }
+                    description: 'ComputeFabric Notebooks & Python Scripts',
+                    accept: {
+                        'application/x-ipynb+json': ['.ipynb'],
+                        'text/x-python': ['.py']
+                    }
                 }]
             });
             currentFileHandle = fileHandle;
@@ -1817,7 +2130,7 @@ async function openNotebook() {
         } else {
             const input = document.createElement('input');
             input.type = 'file';
-            input.accept = '.ipynb';
+            input.accept = '.ipynb,.py';
             input.onchange = async (e) => {
                 const file = e.target.files[0];
                 if (!file) return;
