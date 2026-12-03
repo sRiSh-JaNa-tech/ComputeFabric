@@ -583,6 +583,9 @@ def _handle_distributed_task(ws, data):
     payload = data.get("payload") or {}
     mode = payload.get("mode", "callable")
     fn_b64 = payload.get("fn_b64")
+    fn_source = payload.get("fn_source")
+    fn_name = payload.get("fn_name")
+    py_version = payload.get("py_version")
     args_b64 = payload.get("args_b64")
     kwargs_b64 = payload.get("kwargs_b64")
     items_b64 = payload.get("items_b64")
@@ -601,6 +604,9 @@ def _handle_distributed_task(ws, data):
                     kwargs_b64,
                     items_b64,
                     gpu_id,
+                    fn_source,
+                    fn_name,
+                    py_version,
                 )
                 res = future.result()
                 if state.active_ws and state.is_connected:

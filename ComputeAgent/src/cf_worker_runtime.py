@@ -1,9 +1,20 @@
 import base64
 import concurrent.futures
+import inspect
 import math
+import sys
+import textwrap
 import uuid
 
 import cloudpickle
+
+
+def _extract_callable_source(fn):
+    try:
+        src = textwrap.dedent(inspect.getsource(fn))
+        return src, getattr(fn, "__name__", None)
+    except Exception:
+        return None, getattr(fn, "__name__", None)
 
 
 class WorkerRemoteFuture:
@@ -54,8 +65,12 @@ class WorkerComputeFabricRuntime:
 
     def _execute_callable(self, fn, args, kwargs, target="auto", timeout=300):
         task_id = f"cf-submit-{uuid.uuid4().hex[:10]}"
+        fn_source, fn_name = _extract_callable_source(fn)
         payload = {
             "mode": "callable",
+            "py_version": f"{sys.version_info.major}.{sys.version_info.minor}",
+            "fn_source": fn_source,
+            "fn_name": fn_name,
             "fn_b64": base64.b64encode(cloudpickle.dumps(fn)).decode("ascii"),
             "args_b64": base64.b64encode(cloudpickle.dumps(args)).decode("ascii"),
             "kwargs_b64": base64.b64encode(cloudpickle.dumps(kwargs)).decode("ascii"),
@@ -103,6 +118,8 @@ class WorkerComputeFabricRuntime:
 
         chunks = [item_list[i : i + chunk_size] for i in range(0, len(item_list), chunk_size)]
         fn_b64 = base64.b64encode(cloudpickle.dumps(fn)).decode("ascii")
+        fn_source, fn_name = _extract_callable_source(fn)
+        py_version = f"{sys.version_info.major}.{sys.version_info.minor}"
         batch_id = f"batch-{uuid.uuid4().hex[:8]}"
         batch_tasks = [
             {
@@ -110,6 +127,9 @@ class WorkerComputeFabricRuntime:
                 "type": "execute",
                 "payload": {
                     "mode": "map_chunk",
+                    "py_version": py_version,
+                    "fn_source": fn_source,
+                    "fn_name": fn_name,
                     "fn_b64": fn_b64,
                     "items_b64": base64.b64encode(cloudpickle.dumps(chunk)).decode("ascii"),
                 },
