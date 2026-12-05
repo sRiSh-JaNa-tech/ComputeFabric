@@ -31,6 +31,8 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     updateStatusUI();
     setupKeyboardShortcuts();
+    if (typeof initJupyterKeyboardShortcuts === 'function') initJupyterKeyboardShortcuts();
+    if (typeof initWorkbench === 'function') initWorkbench();
     pollAgents();
     connectCommServer();
     setInterval(pollAgents, 10000);
@@ -158,6 +160,9 @@ function generateCellHtml(id, type = 'code') {
         <div class="cell-container ${type === 'markdown' ? 'cell-markdown' : ''}" id="${id}" onclick="setActiveCell('${id}')">
             <div class="cell-header">
                 <div class="cell-header-left">
+                    <span class="cell-drag-handle" id="drag-handle-${id}" title="Drag to reorder cell" aria-label="Drag to reorder cell">
+                        <svg class="icon-xs" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg>
+                    </span>
                     <div class="cell-gutter" id="gutter-${id}" onclick="toggleCellSelection('${id}', event)" title="Click to select • Shift+Click for range">
                         <div class="cell-select-dot"></div>
                     </div>
@@ -165,6 +170,11 @@ function generateCellHtml(id, type = 'code') {
                     <button type="button" class="cell-play-button" id="play-btn-${id}" onclick="runCell('${id}', false, document.getElementById('agent-select-${id}').value); event.stopPropagation();" title="Run cell (stays on cell; Shift+Enter advances)">
                         ${PLAY_ICON_SVG}
                     </button>
+
+                    <button type="button" class="cell-fold-btn ${type === 'markdown' ? '' : 'hidden'}" id="fold-btn-${id}" onclick="toggleHeadingSectionCollapse('${id}', event)" aria-label="Toggle section fold" title="Collapse / expand Markdown heading section">
+                        <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                    </button>
+                    <span class="fold-count-pill hidden" id="fold-count-${id}"></span>
 
                     <span class="prompt in ${isCode ? '' : 'hidden'}" id="prompt-in-${id}">In [ ]</span>
 
@@ -176,10 +186,17 @@ function generateCellHtml(id, type = 'code') {
                     </div>
 
                     <span class="cell-exec-meta" id="exec-meta-${id}"></span>
+                    <span class="cell-tags-list hidden" id="cell-tags-${id}"></span>
                 </div>
 
                 <div class="cell-header-right">
                     <div class="cell-controls">
+                        <button type="button" class="cell-ctrl-btn" id="collapse-in-${id}" onclick="toggleCellInputCollapse('${id}', event)" title="Collapse / expand input">
+                            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                        </button>
+                        <button type="button" class="cell-ctrl-btn" onclick="openCellMetadataModal('${id}', event)" title="Edit cell tags & metadata">
+                            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
+                        </button>
                         <button type="button" class="cell-ctrl-btn" onclick="moveCellUp('${id}', event)" title="Move cell up">
                             <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>
                         </button>
@@ -209,7 +226,12 @@ function generateCellHtml(id, type = 'code') {
             <div class="cell-output-row hidden" id="output-row-${id}">
                 <div class="output-bar">
                     <span class="prompt out" id="prompt-out-${id}">Out [ ]</span>
-                    <button type="button" class="output-copy-btn" onclick="copyCellOutput('${id}', event)" title="Copy output text">Copy</button>
+                    <div class="output-bar-actions">
+                        <button type="button" class="output-copy-btn" onclick="toggleCellOutputScroll('${id}', event)" title="Toggle scrollable output">Scroll</button>
+                        <button type="button" class="output-copy-btn" onclick="toggleCellOutputCollapse('${id}', event)" title="Collapse / expand output">Fold</button>
+                        <button type="button" class="output-copy-btn" onclick="clearCellOutput('${id}')" title="Clear output">Clear</button>
+                        <button type="button" class="output-copy-btn" onclick="copyCellOutput('${id}', event)" title="Copy output text">Copy</button>
+                    </div>
                 </div>
                 <div id="output-${id}" class="output-area"></div>
             </div>
@@ -260,7 +282,13 @@ function addCell(index = -1, type = 'code', content = '', restoreState = null) {
         executionCount: restoreState ? restoreState.executionCount : null,
         lastAgent: initialAgent,
         lastResult: restoreState ? restoreState.lastResult : null,
-        lastDurationMs: restoreState ? restoreState.lastDurationMs : null
+        lastDurationMs: restoreState ? restoreState.lastDurationMs : null,
+        metadata: (restoreState && restoreState.metadata) ? JSON.parse(JSON.stringify(restoreState.metadata)) : { tags: [] },
+        breakpoints: (restoreState && Array.isArray(restoreState.breakpoints)) ? [...restoreState.breakpoints] : [],
+        collapsedInput: !!(restoreState && restoreState.collapsedInput),
+        collapsedOutput: !!(restoreState && restoreState.collapsedOutput),
+        scrolledOutput: !!(restoreState && restoreState.scrolledOutput),
+        sectionCollapsed: false
     };
 
     const html = generateCellHtml(id, type);
@@ -283,6 +311,7 @@ function addCell(index = -1, type = 'code', content = '', restoreState = null) {
     const editor = CodeMirror.fromTextArea(textarea, {
         mode: type === 'code' ? { name: 'python', version: 3 } : 'markdown',
         lineNumbers: lineNumbersEnabled,
+        gutters: ['CodeMirror-linenumbers', 'cf-breakpoints'],
         indentUnit: 4,
         matchBrackets: true,
         autoCloseBrackets: true,
@@ -291,19 +320,35 @@ function addCell(index = -1, type = 'code', content = '', restoreState = null) {
         extraKeys: {
             'Shift-Enter': () => runCell(id, true, document.getElementById(`agent-select-${id}`).value),
             'Ctrl-Enter': () => runCell(id, false, document.getElementById(`agent-select-${id}`).value),
+            'Ctrl-Space': (cm) => { if (typeof triggerKernelAutocomplete === 'function') triggerKernelAutocomplete(cm); },
+            'Shift-Tab': (cm) => { if (typeof triggerKernelInspect === 'function') triggerKernelInspect(cm); },
+            'Ctrl-Shift--': () => { if (typeof splitActiveCellAtCursor === 'function') splitActiveCellAtCursor(); },
             'Tab': (cm) => {
                 if (cm.somethingSelected()) {
                     cm.indentSelection('add');
+                    return;
+                }
+                const cur = cm.getCursor();
+                const beforeCursor = cm.getLine(cur.line).slice(0, cur.ch);
+                if (cellState.type === 'code' && /[A-Za-z0-9_.]$/.test(beforeCursor) && typeof triggerKernelAutocomplete === 'function') {
+                    triggerKernelAutocomplete(cm);
                 } else {
                     cm.replaceSelection('    ', 'end');
                 }
             },
             'Escape': () => {
+                if (typeof enterCommandMode === 'function') enterCommandMode();
                 if (selectedCells.size > 0) {
                     clearCellSelection();
                     showToast('Selection cleared', 'info');
                 }
             }
+        }
+    });
+
+    editor.on('gutterClick', (_cm, line) => {
+        if (cellState.type === 'code' && typeof toggleBreakpoint === 'function') {
+            toggleBreakpoint(id, line);
         }
     });
 
@@ -333,13 +378,21 @@ function addCell(index = -1, type = 'code', content = '', restoreState = null) {
             markDirty();
             saveBuffer();
         }
+        if (cellState.type === 'markdown' && typeof refreshOutlineSidebar === 'function') {
+            refreshOutlineSidebar();
+        }
     });
 
     editor.on('focus', () => {
         if (activeCellId !== id) {
             setActiveCell(id, false);
         }
+        if (typeof setNotebookMode === 'function') setNotebookMode('edit');
     });
+
+    if (typeof initCellDragDrop === 'function') initCellDragDrop(id);
+    if (typeof renderCellTagsBadges === 'function') renderCellTagsBadges(id);
+    if (typeof restoreCellBreakpoints === 'function') restoreCellBreakpoints(id);
 
     if (!restoreState) {
         setActiveCell(id);
@@ -414,7 +467,7 @@ function syncAgentSelectStyle(selectEl) {
     selectEl.classList.toggle('remote-target', selectEl.value !== 'current');
 }
 
-function deleteCell(id, event) {
+function deleteCell(id, event, skipUndo = false) {
     if (event) event.stopPropagation();
 
     if (cells.length <= 1) {
@@ -425,6 +478,10 @@ function deleteCell(id, event) {
     const idx = getCellIndex(id);
     if (idx === -1) return;
 
+    if (!skipUndo && typeof pushCellUndoState === 'function') {
+        pushCellUndoState('delete cell');
+    }
+
     cells.splice(idx, 1);
     const el = document.getElementById(id);
     if (el) el.remove();
@@ -434,12 +491,13 @@ function deleteCell(id, event) {
 
     if (activeCellId === id) {
         const nextId = cells[Math.min(idx, cells.length - 1)].id;
-        setActiveCell(nextId);
+        setActiveCell(nextId, false);
     }
 
     updateStatusUI();
     logAction('Cell deleted');
     saveBuffer();
+    if (typeof refreshOutlineSidebar === 'function') refreshOutlineSidebar();
 }
 
 function actionDeleteCell() {
@@ -498,11 +556,13 @@ function moveCellUp(id, event) {
     if (event) event.stopPropagation();
     const idx = getCellIndex(id);
     if (idx > 0) {
+        if (typeof pushCellUndoState === 'function') pushCellUndoState('move cell up');
         const el = document.getElementById(id);
         el.parentNode.insertBefore(el, document.getElementById(cells[idx - 1].id));
         [cells[idx - 1], cells[idx]] = [cells[idx], cells[idx - 1]];
         logAction('Moved cell up');
         saveBuffer();
+        if (typeof refreshOutlineSidebar === 'function') refreshOutlineSidebar();
     }
 }
 
@@ -510,11 +570,13 @@ function moveCellDown(id, event) {
     if (event) event.stopPropagation();
     const idx = getCellIndex(id);
     if (idx < cells.length - 1) {
+        if (typeof pushCellUndoState === 'function') pushCellUndoState('move cell down');
         const el = document.getElementById(cells[idx + 1].id);
         el.parentNode.insertBefore(el, document.getElementById(id));
         [cells[idx], cells[idx + 1]] = [cells[idx + 1], cells[idx]];
         logAction('Moved cell down');
         saveBuffer();
+        if (typeof refreshOutlineSidebar === 'function') refreshOutlineSidebar();
     }
 }
 
@@ -690,10 +752,16 @@ function appendLiveOutput(taskId, text, stream) {
     if (!textBlock) {
         textBlock = document.createElement('pre');
         textBlock.className = `output-text ${streamClass}`;
+        textBlock.dataset.rawStream = '';
         outputArea.appendChild(textBlock);
     }
 
-    textBlock.textContent += stripAnsi(text);
+    textBlock.dataset.rawStream = (textBlock.dataset.rawStream || '') + String(text ?? '');
+    if (typeof ansiToHtml === 'function') {
+        textBlock.innerHTML = ansiToHtml(textBlock.dataset.rawStream);
+    } else {
+        textBlock.textContent = stripAnsi(textBlock.dataset.rawStream);
+    }
     outputArea.scrollTop = outputArea.scrollHeight;
 }
 
@@ -851,10 +919,11 @@ async function runCell(id, advanceFocus = false, nodeId = 'current') {
 
     try {
         const url = nodeId === 'current' ? '/api/execute' : `/api/execute/${encodeURIComponent(nodeId)}`;
+        const sessionId = typeof getActiveSessionId === 'function' ? getActiveSessionId() : 'default';
         const executePromise = fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code: content, taskId })
+            body: JSON.stringify({ code: content, taskId, sessionId })
         });
 
         let pollingInterval = null;
@@ -941,6 +1010,9 @@ async function runCell(id, advanceFocus = false, nodeId = 'current') {
         setKernelBusy(false);
         if (ownsTimer) stopToolbarRunTimer(hadError, elapsedMs);
         saveBuffer();
+        if (typeof sidebarOpen !== 'undefined' && sidebarOpen && activeSidebarPanel === 'variables' && typeof refreshVariablesSidebar === 'function') {
+            refreshVariablesSidebar();
+        }
         if (!advanceFocus && scrollArea) {
             requestAnimationFrame(() => { scrollArea.scrollTop = savedScrollTop; });
         }
@@ -1003,7 +1075,13 @@ async function runAllCells() {
                 const sel = document.getElementById(`agent-select-${cell.id}`);
                 const nodeId = sel ? sel.value : 'current';
                 await runCell(cell.id, false, nodeId);
-                if (cell.lastResult?.error) hadError = true;
+                if (cell.lastResult?.error) {
+                    hadError = true;
+                    if (typeof stopOnErrorEnabled !== 'undefined' && stopOnErrorEnabled) {
+                        showToast(`Run All stopped at cell ${completedCode}/${totalCode} due to error`, 'error');
+                        break;
+                    }
+                }
             } else if (cell.type === 'markdown') {
                 renderMarkdown(cell.id, cell.editor.getValue());
             }
@@ -1036,7 +1114,13 @@ async function runAllAbove() {
             if (cell.type === 'code') {
                 const nodeId = document.getElementById(`agent-select-${cell.id}`).value;
                 await runCell(cell.id, false, nodeId);
-                if (cell.lastResult?.error) hadError = true;
+                if (cell.lastResult?.error) {
+                    hadError = true;
+                    if (typeof stopOnErrorEnabled !== 'undefined' && stopOnErrorEnabled) {
+                        showToast(`Run All stopped at cell ${completedCode}/${totalCode} due to error`, 'error');
+                        break;
+                    }
+                }
             }
         }
     } finally {
@@ -1057,7 +1141,13 @@ async function runAllBelow() {
             if (cell.type === 'code') {
                 const nodeId = document.getElementById(`agent-select-${cell.id}`).value;
                 await runCell(cell.id, false, nodeId);
-                if (cell.lastResult?.error) hadError = true;
+                if (cell.lastResult?.error) {
+                    hadError = true;
+                    if (typeof stopOnErrorEnabled !== 'undefined' && stopOnErrorEnabled) {
+                        showToast(`Run All stopped at cell ${completedCode}/${totalCode} due to error`, 'error');
+                        break;
+                    }
+                }
             }
         }
     } finally {
@@ -1116,10 +1206,11 @@ async function runSelectedParallel() {
     });
 
     try {
+        const sessionId = typeof getActiveSessionId === 'function' ? getActiveSessionId() : 'default';
         const response = await fetch('/api/execute_parallel', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ cells: payloadCells })
+            body: JSON.stringify({ cells: payloadCells, sessionId })
         });
         const data = await response.json();
         const results = data.results || [];
@@ -1163,7 +1254,12 @@ function changeActiveCellType(type) {
     const typeTag = document.getElementById(`type-tag-${activeCellId}`);
 
     if (typeTag) typeTag.textContent = cellTypeShortLabel(type);
-    if (el) el.classList.toggle('cell-markdown', type === 'markdown');
+    const foldBtn = document.getElementById(`fold-btn-${activeCellId}`);
+    if (foldBtn) foldBtn.classList.toggle('hidden', type !== 'markdown');
+    if (el) {
+        el.classList.toggle('cell-markdown', type === 'markdown');
+        el.classList.toggle('cell-raw', type === 'raw');
+    }
 
     if (type === 'markdown' || type === 'raw') {
         cell.editor.setOption('mode', 'markdown');
@@ -1193,12 +1289,15 @@ function renderMarkdown(id, content) {
 
     if (content.trim() === '') {
         mdContainer.innerHTML = '<span class="markdown-placeholder">Double-click to edit Markdown</span>';
+    } else if (typeof renderMarkdownWithMath === 'function') {
+        mdContainer.innerHTML = renderMarkdownWithMath(content);
     } else {
         mdContainer.innerHTML = marked.parse(content);
     }
 
     mdContainer.classList.remove('hidden');
     editorWrapper.classList.add('hidden');
+    if (typeof refreshOutlineSidebar === 'function') refreshOutlineSidebar();
 }
 
 function editMarkdown(id) {
@@ -1271,10 +1370,16 @@ function resetNotebookCanvas(filename) {
 
 async function actionRestartKernel() {
     try {
-        const res = await fetch('/api/kernel/restart', { method: 'POST' });
+        const sessionId = typeof getActiveSessionId === 'function' ? getActiveSessionId() : 'default';
+        const res = await fetch('/api/kernel/restart', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId })
+        });
         if (!res.ok) throw new Error('Restart failed');
         logAction('Local and cluster kernel restarted');
         showToast('Kernel & cluster state reset', 'success');
+        if (typeof refreshVariablesSidebar === 'function') refreshVariablesSidebar();
     } catch (err) {
         console.error(err);
         showToast('Failed to restart kernel', 'error');
@@ -1298,20 +1403,23 @@ function actionRestartClear() {
 }
 
 function interruptActiveCell() {
-    if (!activeCellId) return;
-    const select = document.getElementById(`agent-select-${activeCellId}`);
+    const targetId = currentlyRunningCellId || activeCellId;
+    if (!targetId) return;
+    const select = document.getElementById(`agent-select-${targetId}`);
     if (!select) return;
-    const cell = cells.find(c => c.id === activeCellId);
+    const cell = cells.find(c => c.id === targetId);
     const nodeId = select.value;
+    const sessionId = typeof getActiveSessionId === 'function' ? getActiveSessionId() : 'default';
     fetch('/api/interrupt/' + encodeURIComponent(nodeId), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ taskId: cell ? cell.lastTaskId : null })
+        body: JSON.stringify({ taskId: cell ? cell.lastTaskId : null, sessionId })
     })
         .then(res => res.json())
         .then(res => {
             if (res.error) showToast(res.error, 'warning');
-            else showToast('Interrupt signal sent to ' + nodeId, 'success');
+            else if (res.status === 'idle') showToast('Kernel is currently idle', 'info');
+            else showToast('Interrupt signal sent to ' + (nodeId === 'current' ? 'Local Kernel' : nodeId), 'success');
         })
         .catch(() => showToast('Error sending interrupt', 'error'));
 }
@@ -2054,22 +2162,35 @@ function renderOutputs(id, data, executionCount) {
 
     const hasOutput = data.output && data.output.trim().length > 0;
     const hasImages = data.images && data.images.length > 0;
+    const hasRich = Array.isArray(data.richOutputs) && data.richOutputs.length > 0;
     const hasError = !!data.error;
 
     if (hasError) {
         outputRow.classList.remove('hidden');
         outPrompt.textContent = 'Error';
         outputArea.classList.add('output-error');
-        outputArea.textContent = stripAnsi(data.error);
-    } else if (hasOutput || hasImages) {
+        if (typeof ansiToHtml === 'function') {
+            outputArea.innerHTML = `<pre class="output-text">${ansiToHtml(data.error)}</pre>`;
+        } else {
+            outputArea.textContent = stripAnsi(data.error);
+        }
+    } else if (hasOutput || hasImages || hasRich) {
         outputRow.classList.remove('hidden');
         outPrompt.textContent = executionCount != null ? `Out [${executionCount}]` : 'Out';
 
         if (hasOutput) {
             const textBlock = document.createElement('pre');
             textBlock.className = 'output-text';
-            textBlock.textContent = stripAnsi(data.output);
+            if (typeof ansiToHtml === 'function') {
+                textBlock.innerHTML = ansiToHtml(data.output);
+            } else {
+                textBlock.textContent = stripAnsi(data.output);
+            }
             outputArea.appendChild(textBlock);
+        }
+
+        if (hasRich && typeof renderRichOutputBundles === 'function') {
+            renderRichOutputBundles(outputArea, data.richOutputs);
         }
 
         if (hasImages) {
@@ -2361,10 +2482,15 @@ async function downloadPython(isSaveAs = false) {
     }
 }
 
-async function downloadIpynb(isSaveAs = false) {
+function buildNotebookJsonObject() {
     const notebook = {
         cells: [],
         metadata: {
+            kernelspec: {
+                display_name: 'Python 3',
+                language: 'python',
+                name: 'python3'
+            },
             computefabric: {
                 created_at: new Date().toISOString()
             }
@@ -2375,12 +2501,14 @@ async function downloadIpynb(isSaveAs = false) {
 
     cells.forEach((c, idx) => {
         const cfg = getCellConfiguration(c, idx);
+        const mergedMeta = {
+            ...(c.metadata || {}),
+            computefabric_agent: cfg.target || 'current',
+            computefabric_config: cfg
+        };
         const cellData = {
             cell_type: c.type === 'code' ? 'code' : (c.type === 'raw' ? 'raw' : 'markdown'),
-            metadata: {
-                computefabric_agent: cfg.target || 'current',
-                computefabric_config: cfg
-            },
+            metadata: mergedMeta,
             source: c.editor.getValue().split('\n').map((l, i, a) => l + (i < a.length - 1 ? '\n' : ''))
         };
 
@@ -2404,6 +2532,15 @@ async function downloadIpynb(isSaveAs = false) {
                         text: c.lastResult.output.split('\n').map((l, i, a) => l + (i < a.length - 1 ? '\n' : ''))
                     });
                 }
+                if (Array.isArray(c.lastResult.richOutputs)) {
+                    c.lastResult.richOutputs.forEach(ro => {
+                        cellData.outputs.push({
+                            output_type: ro.output_type || 'display_data',
+                            data: ro.data || {},
+                            metadata: ro.metadata || {}
+                        });
+                    });
+                }
                 if (c.lastResult.images && c.lastResult.images.length > 0) {
                     c.lastResult.images.forEach(img => {
                         cellData.outputs.push({
@@ -2417,7 +2554,11 @@ async function downloadIpynb(isSaveAs = false) {
         }
         notebook.cells.push(cellData);
     });
+    return notebook;
+}
 
+async function downloadIpynb(isSaveAs = false) {
+    const notebook = buildNotebookJsonObject();
     const jsonString = JSON.stringify(notebook, null, 2);
     const baseName = (currentFilename || 'ComputeFabric').replace(/\.(ipynb|py)$/i, '');
     const suggestedName = `${baseName}.ipynb`;
@@ -2515,22 +2656,26 @@ async function processNotebookFile(file) {
                             executionCount,
                             lastAgent,
                             targetNodeName: c.metadata?.computefabric_config?.worker?.nodeName || null,
+                            metadata: { ...(c.metadata || {}), tags: Array.isArray(c.metadata?.tags) ? c.metadata.tags : [] },
                             lastResult: null
                         };
 
                         if (type === 'code' && c.outputs && c.outputs.length > 0) {
-                            cellState.lastResult = { output: '', error: null, images: [] };
+                            cellState.lastResult = { output: '', error: null, images: [], richOutputs: [] };
                             c.outputs.forEach(out => {
                                 if (out.output_type === 'error') {
                                     cellState.lastResult.error = (out.traceback || []).join('\n') || out.evalue;
                                 } else if (out.output_type === 'stream') {
                                     cellState.lastResult.output += (Array.isArray(out.text) ? out.text.join('') : out.text);
                                 } else if (out.output_type === 'execute_result' || out.output_type === 'display_data') {
-                                    if (out.data && out.data['image/png']) {
-                                        cellState.lastResult.images.push(out.data['image/png']);
-                                    }
-                                    if (out.data && out.data['text/plain']) {
-                                        cellState.lastResult.output += (Array.isArray(out.data['text/plain']) ? out.data['text/plain'].join('') : out.data['text/plain']) + '\n';
+                                    const d = out.data || {};
+                                    const hasRichMime = d['text/html'] || d['text/latex'] || d['text/markdown'] || d['image/svg+xml'] || d['application/json'];
+                                    if (hasRichMime) {
+                                        cellState.lastResult.richOutputs.push({ output_type: out.output_type, data: d, metadata: out.metadata || {} });
+                                    } else if (d['image/png']) {
+                                        cellState.lastResult.images.push(d['image/png']);
+                                    } else if (d['text/plain']) {
+                                        cellState.lastResult.output += (Array.isArray(d['text/plain']) ? d['text/plain'].join('') : d['text/plain']) + '\n';
                                     }
                                 }
                             });
