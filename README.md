@@ -71,3 +71,9 @@ docker compose -f docker-compose.worker.yml up --build -d
 | **Ctrl + .** | Switch execution target to the **next** target |
 | **Ctrl + ,** | Switch execution target to the **previous** target |
 | **Ctrl + S** | Save notebook state (`.ipynb`) |
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
