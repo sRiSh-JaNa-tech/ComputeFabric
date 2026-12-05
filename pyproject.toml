@@ -7,7 +7,11 @@ name = "computefabric-cloud"
 version = "0.2.0"
 description = "Nonstop self-healing ComputeFabric worker package for cloud VMs and GPU clusters"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+]
 dependencies = [
     "flask>=2.3",
     "flask-cors>=4.0",
@@ -38,10 +42,12 @@ gpu = [
 
 [project.scripts]
 cf-cloud-worker = "computefabric_cloud.cli:main"
+computefabric = "computefabric_app.launcher:main"
 
 [tool.setuptools]
-packages = ["computefabric_cloud", "computefabric_cloud.cust_func"]
+packages = ["computefabric_cloud", "computefabric_cloud.cust_func", "computefabric_app"]
 
 [tool.setuptools.package-dir]
 computefabric_cloud = "ComputeAgent/src"
 "computefabric_cloud.cust_func" = "ComputeAgent/src/cust_func"
+computefabric_app = "computefabric_app"
