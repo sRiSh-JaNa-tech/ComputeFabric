@@ -1,4 +1,5 @@
 import express, { NextFunction, Request, Response } from 'express';
+import crypto from 'crypto';
 import http from 'http';
 import dgram from 'dgram';
 import path from 'path';
@@ -1574,20 +1575,37 @@ wss.on('connection', (ws, req) => {
   attachSocketHandlers(ws, remoteIp, { origin: 'lan' });
 });
 
-// ── Optional LAN UDP Discovery Responder ─────────────────────────────────────
+// ── Multi-Head Token-Matched Discovery Beacon & Endpoint ────────────────────
+function computeDiscoveryTokenProof(token: string, nonce: string): string {
+  return crypto.createHash('sha256').update(`cf-discover:${token}:${nonce}`).digest('hex');
+}
+
+function buildDiscoveryPayload(nonce: string) {
+  const cleanNonce = String(nonce || '').trim().slice(0, 64);
+  return {
+    service: 'computefabric-head',
+    clusterName: CLUSTER_NAME,
+    wsPort: PUBLIC_PORT || PORT,
+    requiresToken: Boolean(CLUSTER_TOKEN),
+    nonce: cleanNonce,
+    tokenProof: computeDiscoveryTokenProof(CLUSTER_TOKEN, cleanNonce),
+  };
+}
+
+app.get('/_cf/discover', (req: Request, res: Response) => {
+  const nonce = typeof req.query.nonce === 'string' ? req.query.nonce : '';
+  res.json(buildDiscoveryPayload(nonce));
+});
+
 function startLanDiscoveryBeacon() {
   if (process.env.ENABLE_LAN_DISCOVERY === 'false') return;
   try {
     const udp = dgram.createSocket('udp4');
     udp.on('message', (msg, rinfo) => {
-      if (msg.toString().trim() === 'COMPUTEFABRIC_DISCOVER') {
-        const reply = Buffer.from(
-          JSON.stringify({
-            service: 'computefabric-head',
-            clusterName: CLUSTER_NAME,
-            wsPort: PORT,
-          })
-        );
+      const text = msg.toString().trim();
+      if (text === 'COMPUTEFABRIC_DISCOVER' || text.startsWith('COMPUTEFABRIC_DISCOVER:')) {
+        const nonce = text.includes(':') ? text.slice(text.indexOf(':') + 1).trim() : '';
+        const reply = Buffer.from(JSON.stringify(buildDiscoveryPayload(nonce)));
         udp.send(reply, rinfo.port, rinfo.address);
       }
     });
@@ -1607,6 +1625,15 @@ function startSinglePortGateway() {
 
   const upstream = new URL(NOTEBOOK_UPSTREAM_URL);
   const gatewayServer = http.createServer((req, res) => {
+    const reqUrl = req.url || '/';
+    if (req.method === 'GET' && (reqUrl === '/_cf/discover' || reqUrl.startsWith('/_cf/discover?'))) {
+      const parsed = new URL(reqUrl, `http://127.0.0.1:${PUBLIC_PORT}`);
+      const nonce = parsed.searchParams.get('nonce') || '';
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(buildDiscoveryPayload(nonce)));
+      return;
+    }
+
     const proxyReq = http.request(
       {
         hostname: upstream.hostname,

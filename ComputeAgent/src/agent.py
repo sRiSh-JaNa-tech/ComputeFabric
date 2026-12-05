@@ -3,9 +3,14 @@ import asyncio
 import concurrent.futures
 import concurrent.futures.process
 import gc
+import hashlib
+import hmac
+import ipaddress
 import multiprocessing
 import queue
 import secrets
+import urllib.parse
+import urllib.request
 
 import cloudpickle
 import psutil
@@ -383,6 +388,13 @@ AGENT_MODE = os.getenv("CF_AGENT_MODE", "client").strip().lower()
 LISTEN_HOST = os.getenv("CF_LISTEN_HOST", "0.0.0.0").strip()
 LISTEN_PORT = int(os.getenv("CF_LISTEN_PORT", "8765"))
 DISCOVERY_PORT = int(os.getenv("CF_DISCOVERY_PORT", "5381"))
+DISCOVERY_SUBNET = os.getenv("CF_DISCOVERY_SUBNET", "").strip()
+HEAD_CANDIDATES = os.getenv("CF_HEAD_CANDIDATES", "").strip()
+DISCOVERY_PORTS = [
+    int(p.strip())
+    for p in os.getenv("CF_DISCOVERY_PORTS", "18780,8000,5380").split(",")
+    if p.strip().isdigit()
+]
 MAX_CONCURRENT_TASKS = max(1, int(os.getenv("CF_MAX_CONCURRENT_TASKS", str(min(4, os.cpu_count() or 1)))))
 GPU_PER_TASK = os.getenv("CF_GPU_PER_TASK", "0").strip().lower() in ("1", "true", "yes")
 NODE_ORIGIN = os.getenv("CF_NODE_ORIGIN", "cloud" if AGENT_MODE == "server" else "lan").strip().lower()
@@ -536,28 +548,270 @@ def _next_gpu_id():
     return idx
 
 
-def _discover_lan_head(timeout_sec=2.0):
-    """Broadcast a UDP discovery probe on the LAN to locate a Head CommServer."""
+def _compute_discovery_proof(token: str, nonce: str) -> str:
+    return hashlib.sha256(f"cf-discover:{token}:{nonce}".encode("utf-8")).hexdigest()
+
+
+def _discovery_token_matches(info: dict, token: str, nonce: str) -> bool:
+    proof = info.get("tokenProof")
+    if isinstance(proof, str) and proof:
+        expected = _compute_discovery_proof(token or "", nonce or "")
+        return hmac.compare_digest(proof.strip().lower(), expected.lower())
+    # Legacy Head without tokenProof: only accept when worker has no token required
+    return not bool(token)
+
+
+def _discover_lan_heads_udp(
+    token: str = None,
+    timeout_sec: float = 1.8,
+    discovery_port: int = None,
+    broadcast_addr: str = "255.255.255.255",
+    nonce: str = None,
+):
+    """Broadcast a nonce-challenged UDP probe and collect ALL responding Head CommServers."""
+    token = CLUSTER_TOKEN if token is None else token
+    port = DISCOVERY_PORT if discovery_port is None else int(discovery_port)
+    nonce = nonce or secrets.token_hex(12)
+    probe_bytes = f"COMPUTEFABRIC_DISCOVER:{nonce}".encode("utf-8")
+
+    found = {}
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        sock.settimeout(timeout_sec)
-        sock.sendto(b"COMPUTEFABRIC_DISCOVER", ("255.255.255.255", DISCOVERY_PORT))
-        data, addr = sock.recvfrom(4096)
-        info = json.loads(data.decode("utf-8"))
-        if info.get("service") == "computefabric-head":
-            ws_port = info.get("wsPort", 5380)
-            return f"ws://{addr[0]}:{ws_port}"
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        t_start = time.monotonic()
+        sock.sendto(probe_bytes, (broadcast_addr, port))
+        resent = False
+        deadline = t_start + max(0.2, float(timeout_sec))
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not resent and (time.monotonic() - t_start) >= min(0.35, timeout_sec * 0.4):
+                try:
+                    sock.sendto(probe_bytes, (broadcast_addr, port))
+                except Exception:
+                    pass
+                resent = True
+
+            sock.settimeout(min(remaining, 0.25))
+            try:
+                data, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            try:
+                info = json.loads(data.decode("utf-8"))
+            except Exception:
+                continue
+            if info.get("service") != "computefabric-head":
+                continue
+
+            ws_port = int(info.get("wsPort") or 18780)
+            host = addr[0]
+            key = (host, ws_port)
+            if key not in found:
+                latency_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+                matched = _discovery_token_matches(info, token, nonce)
+                found[key] = {
+                    "host": host,
+                    "wsPort": ws_port,
+                    "url": f"ws://{host}:{ws_port}",
+                    "clusterName": info.get("clusterName") or "ComputeFabric",
+                    "requiresToken": bool(info.get("requiresToken", False)),
+                    "tokenMatched": matched,
+                    "source": "udp",
+                    "latencyMs": latency_ms,
+                }
     except Exception:
-        return None
+        pass
     finally:
         sock.close()
+
+    return sorted(found.values(), key=lambda h: h["latencyMs"])
+
+
+def _probe_http_head(host: str, port: int, nonce: str, token: str, timeout_sec: float = 0.45):
+    """Probe a single host:port HTTP /_cf/discover endpoint and verify its tokenProof."""
+    q = urllib.parse.urlencode({"nonce": nonce})
+    url = f"http://{host}:{port}/_cf/discover?{q}"
+    t0 = time.monotonic()
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            if resp.status != 200:
+                return None
+            info = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+    if info.get("service") != "computefabric-head":
+        return None
+
+    ws_port = int(info.get("wsPort") or port)
+    latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+    return {
+        "host": host,
+        "wsPort": ws_port,
+        "url": f"ws://{host}:{ws_port}",
+        "clusterName": info.get("clusterName") or "ComputeFabric",
+        "requiresToken": bool(info.get("requiresToken", False)),
+        "tokenMatched": _discovery_token_matches(info, token, nonce),
+        "source": "http",
+        "latencyMs": latency_ms,
+    }
+
+
+def _expand_discovery_hosts(subnet: str = "", candidates: str = "", include_local: bool = True):
+    hosts = []
+    seen = set()
+
+    def _add(h):
+        h = (h or "").strip()
+        if h and h not in seen:
+            seen.add(h)
+            hosts.append(h)
+
+    if candidates:
+        for item in candidates.split(","):
+            _add(item)
+
+    if subnet:
+        try:
+            net = ipaddress.ip_network(subnet.strip(), strict=False)
+            # Cap subnet scan to /22 (1024 hosts) to stay fast & polite on campus Wi-Fi
+            if net.num_addresses <= 1024:
+                for ip in net.hosts():
+                    _add(str(ip))
+        except ValueError:
+            agent_log(f"Ignoring invalid CF_DISCOVERY_SUBNET: {subnet}")
+
+    if include_local:
+        _add("host.docker.internal")
+        _add("127.0.0.1")
+
+    return hosts
+
+
+def _discover_heads_http(
+    hosts: list,
+    ports: list,
+    token: str = None,
+    nonce: str = None,
+    timeout_sec: float = 0.45,
+    max_workers: int = 64,
+):
+    """Probe candidate hosts/ports in parallel over HTTP /_cf/discover."""
+    token = CLUSTER_TOKEN if token is None else token
+    nonce = nonce or secrets.token_hex(12)
+    targets = [(h, int(p)) for h in hosts for p in ports]
+    if not targets:
+        return []
+
+    found = {}
+    pool_size = min(max_workers, max(1, len(targets)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=pool_size) as pool:
+        futs = [pool.submit(_probe_http_head, h, p, nonce, token, timeout_sec) for h, p in targets]
+        for fut in concurrent.futures.as_completed(futs):
+            try:
+                res = fut.result()
+            except Exception:
+                res = None
+            if res:
+                key = (res["host"], res["wsPort"])
+                if key not in found or res["latencyMs"] < found[key]["latencyMs"]:
+                    found[key] = res
+
+    return sorted(found.values(), key=lambda h: h["latencyMs"])
+
+
+def discover_all_heads(
+    token: str = None,
+    timeout_sec: float = 1.8,
+    discovery_port: int = None,
+    broadcast_addr: str = "255.255.255.255",
+    subnet: str = None,
+    candidates: str = None,
+    ports: list = None,
+    include_local: bool = True,
+    http_timeout_sec: float = 0.45,
+):
+    """
+    Discover ALL ComputeFabric Head servers across UDP LAN broadcast and HTTP /_cf/discover,
+    returning all discovered Heads and selecting the lowest-latency Head whose token matches.
+    """
+    token = CLUSTER_TOKEN if token is None else token
+    subnet = DISCOVERY_SUBNET if subnet is None else subnet
+    candidates = HEAD_CANDIDATES if candidates is None else candidates
+    ports = DISCOVERY_PORTS if ports is None else ports
+    nonce = secrets.token_hex(12)
+
+    combined = {}
+
+    udp_heads = _discover_lan_heads_udp(
+        token=token,
+        timeout_sec=timeout_sec,
+        discovery_port=discovery_port,
+        broadcast_addr=broadcast_addr,
+        nonce=nonce,
+    )
+    for h in udp_heads:
+        combined[(h["host"], h["wsPort"])] = h
+
+    http_hosts = _expand_discovery_hosts(subnet=subnet, candidates=candidates, include_local=include_local)
+    if http_hosts and ports:
+        http_heads = _discover_heads_http(
+            hosts=http_hosts,
+            ports=ports,
+            token=token,
+            nonce=nonce,
+            timeout_sec=http_timeout_sec,
+        )
+        for h in http_heads:
+            key = (h["host"], h["wsPort"])
+            if key not in combined:
+                combined[key] = h
+
+    all_heads = sorted(combined.values(), key=lambda h: h["latencyMs"])
+    matching = [h for h in all_heads if h["tokenMatched"]]
+    selected = matching[0] if matching else None
+    return {
+        "allHeads": all_heads,
+        "matchingHeads": matching,
+        "selected": selected,
+    }
+
+
+def _discover_lan_head(timeout_sec=1.8):
+    """Discover all Heads on the network and return the URL of the one matching CF_CLUSTER_TOKEN."""
+    result = discover_all_heads(timeout_sec=timeout_sec)
+    all_heads = result["allHeads"]
+    selected = result["selected"]
+
+    if all_heads:
+        summary = ", ".join(
+            f"{h['clusterName']}@{h['url']} [{'MATCH' if h['tokenMatched'] else 'token-mismatch'}, {h['source']}, {h['latencyMs']}ms]"
+            for h in all_heads
+        )
+        agent_log(f"Discovered {len(all_heads)} Head(s) on network: {summary}")
+
+    if selected:
+        return selected["url"]
+
+    if all_heads:
+        agent_log(
+            f"Found {len(all_heads)} Head(s), but NONE matched this worker's CF_CLUSTER_TOKEN. "
+            "Refusing to connect to an unauthorized cluster."
+        )
     return None
 
 
 def connect_host():
-    """Resolve Head CommServer WebSocket URL (env -> LAN UDP discovery)."""
-    if COMM_SERVER_URL:
+    """Resolve Head CommServer WebSocket URL (explicit env -> token-matched multi-Head discovery)."""
+    if COMM_SERVER_URL and COMM_SERVER_URL.lower() != "auto":
         url = COMM_SERVER_URL
         if url.startswith("https://"):
             url = url.replace("https://", "wss://", 1)
@@ -566,15 +820,20 @@ def connect_host():
         agent_log(f"Using configured COMM_SERVER_URL: {url}")
         return url
 
-    agent_log(f"Attempting LAN UDP discovery on port {DISCOVERY_PORT}...")
+    agent_log(
+        f"Searching network for ComputeFabric Head matching cluster token "
+        f"(UDP:{DISCOVERY_PORT}, HTTP ports:{DISCOVERY_PORTS}"
+        f"{f', subnet:{DISCOVERY_SUBNET}' if DISCOVERY_SUBNET else ''})..."
+    )
     discovered = _discover_lan_head()
     if discovered:
-        agent_log(f"Discovered Head CommServer on LAN: {discovered}")
+        agent_log(f"Matched Head CommServer: {discovered}")
         return discovered
 
     raise RuntimeError(
-        "No COMM_SERVER_URL configured and LAN discovery found no Head server. "
-        "Set COMM_SERVER_URL=ws://<HEAD_LAN_IP>:5380."
+        "No matching Head server found via network discovery. "
+        "Verify CF_CLUSTER_TOKEN matches your Head, or set COMM_SERVER_URL=ws://<HEAD_LAN_IP>:18780 "
+        "or CF_DISCOVERY_SUBNET=<subnet>/24."
     )
 
 

@@ -8,9 +8,11 @@ services:
     restart: unless-stopped
     environment:
       PORT: "5000"
-      # Outbound-only connection to the Head Computer's single port (8000).
-      # Zero inbound ports are opened on worker devices.
-      COMM_SERVER_URL: "${COMM_SERVER_URL:-ws://host.docker.internal:8000}"
+      # Set to 'auto' (default) for multi-Head token-matched discovery, or explicit ws://<HEAD_IP>:18780
+      COMM_SERVER_URL: "${COMM_SERVER_URL:-auto}"
+      CF_DISCOVERY_SUBNET: "${CF_DISCOVERY_SUBNET:-}"
+      CF_HEAD_CANDIDATES: "${CF_HEAD_CANDIDATES:-}"
+      CF_DISCOVERY_PORTS: "${CF_DISCOVERY_PORTS:-18780,8000,5380}"
       CF_CLUSTER_TOKEN: "${CF_CLUSTER_TOKEN:-computefabric-lan-secret}"
       CF_NODE_NAME: "${CF_NODE_NAME:-}"
       CF_AGENT_MODE: "${CF_AGENT_MODE:-client}"
