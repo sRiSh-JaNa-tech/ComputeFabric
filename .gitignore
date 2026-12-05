@@ -49,6 +49,3 @@ data/
 # OS
 .DS_Store
 Thumbs.db
-
-# Local Docs
-architecture.md
