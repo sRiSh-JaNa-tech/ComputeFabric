@@ -32,9 +32,13 @@ services:
       COMM_SERVER_URL: "http://comm_server:5380"
       COMM_SERVER_PUBLIC_PORT: "8000"
       CF_CLUSTER_TOKEN: "${CF_CLUSTER_TOKEN:-computefabric-lan-secret}"
+      CF_WORKSPACE_DIR: "/workspace"
       FLASK_DEBUG: "false"
+    volumes:
+      - notebook_workspace:/workspace
     depends_on:
       - comm_server
 
 volumes:
   comm_data:
+  notebook_workspace:

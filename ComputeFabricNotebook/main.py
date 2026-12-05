@@ -16,6 +16,8 @@ from traitlets.config import Config
 
 from cf_runtime import ComputeFabricRuntime
 from imports import *
+from kernel_manager import KernelManager, discover_kernelspecs
+from workspace_manager import TerminalSession, WorkspaceManager, export_notebook
 
 load_dotenv()
 
@@ -240,29 +242,48 @@ def _custom_input(prompt=""):
         return resp
 
 
-jupyter_shell = None
+kernel_manager = KernelManager(cf_runtime, _custom_input)
+workspace_manager = WorkspaceManager()
+terminal_session = TerminalSession(workspace_manager.root)
+
+# Keep kernel_globals & jupyter_shell pointing at the default session for full compatibility
+_default_session = kernel_manager.get_or_create("default")
+kernel_globals = _default_session.user_ns
+jupyter_shell = _default_session.shell
 
 
-def _create_jupyter_shell(user_ns):
-    cfg = Config()
-    cfg.InteractiveShell.colors = "nocolor"
-    cfg.HistoryManager.enabled = False
-    shell = InteractiveShell(config=cfg, user_ns=user_ns)
-    shell.showtraceback = lambda *a, **kw: None
-    shell.showsyntaxerror = lambda *a, **kw: None
-    shell.displayhook.write_output_prompt = lambda: None
-    return shell
-
-
-def _init_kernel_globals():
+def _init_kernel_globals(session_id: str = "default"):
     global kernel_globals, jupyter_shell
-    kernel_globals.clear()
-    jupyter_shell = _create_jupyter_shell(kernel_globals)
-    kernel_globals["input"] = _custom_input
-    kernel_globals["cf"] = cf_runtime
+    sess = kernel_manager.get_or_create(session_id)
+    sess.reset()
+    if sess.session_id == "default":
+        kernel_globals = sess.user_ns
+        jupyter_shell = sess.shell
 
 
-_init_kernel_globals()
+class _StreamTee:
+    """Thread-safe sys.stdout/sys.stderr tee for Windows host execution."""
+
+    def __init__(self, target_list, output_queue, stream_name, orig_stream):
+        self.target_list = target_list
+        self.output_queue = output_queue
+        self.stream_name = stream_name
+        self.orig_stream = orig_stream
+        self.encoding = getattr(orig_stream, "encoding", "utf-8")
+
+    def write(self, text):
+        if not text:
+            return 0
+        s = str(text)
+        self.target_list.append(s)
+        self.output_queue.put({"text": s, "stream": self.stream_name})
+        return len(s)
+
+    def flush(self):
+        return None
+
+    def isatty(self):
+        return False
 
 
 class StreamingCapture:
@@ -278,6 +299,9 @@ class StreamingCapture:
         self.output_queue = queue.Queue()
         self.captured_stdout = []
         self.captured_stderr = []
+        self._use_python_streams = (os.name == "nt")
+        self._orig_stdout = None
+        self._orig_stderr = None
 
     def _read_pipe(self, pipe_read, fd_name):
         while not self.stop_event.is_set():
@@ -335,6 +359,13 @@ class StreamingCapture:
         self.sender_thread = threading.Thread(target=self._send_queue, daemon=True)
         self.sender_thread.start()
 
+        if self._use_python_streams:
+            self._orig_stdout = sys.stdout
+            self._orig_stderr = sys.stderr
+            sys.stdout = _StreamTee(self.captured_stdout, self.output_queue, "stdout", self._orig_stdout)
+            sys.stderr = _StreamTee(self.captured_stderr, self.output_queue, "stderr", self._orig_stderr)
+            return self
+
         for fd in self.target_fds:
             fd_name = "stdout" if fd == 1 else "stderr"
             try:
@@ -352,13 +383,19 @@ class StreamingCapture:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._use_python_streams:
+            if self._orig_stdout is not None:
+                sys.stdout = self._orig_stdout
+            if self._orig_stderr is not None:
+                sys.stderr = self._orig_stderr
+            self.stop_event.set()
+            if hasattr(self, "sender_thread"):
+                self.sender_thread.join(timeout=1.0)
+            return
+
         try:
             sys.stdout.flush()
             sys.stderr.flush()
-            if os.name == "nt":
-                import ctypes
-
-                ctypes.cdll.msvcrt.fflush(None)
         except Exception:
             pass
 
@@ -383,6 +420,7 @@ class StreamingCapture:
 
 
 ws_client = None
+_last_local_reset_ts = 0.0
 
 
 def start_ws_client():
@@ -405,7 +443,8 @@ def start_ws_client():
                             except Exception:
                                 pass
                     elif msg_type == "reset_kernel":
-                        _init_kernel_globals()
+                        if time.time() - _last_local_reset_ts > 2.5:
+                            _init_kernel_globals()
                 except Exception:
                     pass
 
@@ -502,74 +541,16 @@ def _patch_plt_show(image_list):
         return None
 
 
-def _execute_local_code(code: str, task_id: str):
-    stdout_capture = io.StringIO()
-    stderr_capture = io.StringIO()
-    error_msg = None
-    captured_images = []
-    original_show = _patch_plt_show(captured_images)
-    cap = StreamingCapture(ws_client, "notebook-engine", task_id)
-
-    try:
-        with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(
-            stderr_capture
-        ), cap:
-            res = jupyter_shell.run_cell(code, store_history=False)
-            kernel_globals["input"] = _custom_input
-            kernel_globals["cf"] = cf_runtime
-
-            err = res.error_before_exec or res.error_in_exec
-            if err is not None:
-                error_msg = "".join(traceback.format_exception(type(err), err, err.__traceback__))
-            else:
-                try:
-                    transformed = jupyter_shell.transform_cell(code)
-                    tree = ast.parse(transformed)
-                    import_statements = [
-                        ast.unparse(node)
-                        for node in tree.body
-                        if isinstance(node, (ast.Import, ast.ImportFrom))
-                    ]
-                    if import_statements and ws_client is not None:
-                        try:
-                            ws_client.send(
-                                json.dumps(
-                                    {
-                                        "type": "broadcast_imports",
-                                        "nodeId": "notebook-engine",
-                                        "imports": "\n".join(import_statements),
-                                    }
-                                )
-                            )
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-    except Exception:
-        error_msg = traceback.format_exc()
-
-    captured_images.extend(_capture_matplotlib_figures())
-
-    if original_show is not None:
-        try:
-            plt.show = original_show
-        except Exception:
-            pass
-
-    threading.Thread(target=_sync_globals_to_cache, daemon=True).start()
-
-    full_output = stdout_capture.getvalue() + "".join(cap.captured_stdout)
-    full_stderr = stderr_capture.getvalue() + "".join(cap.captured_stderr)
-    if full_stderr and not error_msg:
-        full_output = f"{full_output}{full_stderr}"
-
-    return {
-        "output": full_output,
-        "error": error_msg,
-        "images": captured_images,
-        "executedOn": "current",
-        "nodeName": "Head (Local Kernel)",
-    }
+def _execute_local_code(code: str, task_id: str, session_id: str = "default"):
+    sess = kernel_manager.get_or_create(session_id)
+    sync_cb = _sync_globals_to_cache if sess.session_id == "default" else None
+    return sess.execute(
+        code=code,
+        task_id=task_id,
+        streaming_capture_cls=StreamingCapture,
+        ws_client=ws_client,
+        sync_cb=sync_cb,
+    )
 
 
 @app.after_request
@@ -682,6 +663,7 @@ def execute_code(node_id="current"):
     code = data.get("code", "")
     task_id = data.get("taskId") or str(uuid.uuid4())
     timeout_ms = data.get("timeoutMs", 300000)
+    session_id = data.get("sessionId") or "default"
 
     if node_id != "current":
         payload = {
@@ -707,16 +689,17 @@ def execute_code(node_id="current"):
                 return jsonify(result), resp.status_code
             updated_vars = result.pop("updatedVars", None)
             if isinstance(updated_vars, dict):
+                sess = kernel_manager.get_or_create(session_id)
                 for k, v in updated_vars.items():
                     try:
-                        kernel_globals[k] = _deserialize(v)
+                        sess.user_ns[k] = _deserialize(v)
                     except Exception:
                         pass
             return jsonify(result)
         except Exception as e:
             return jsonify({"error": f"CommServer Error: {str(e)}"}), 500
 
-    return jsonify(_execute_local_code(code, task_id))
+    return jsonify(_execute_local_code(code, task_id, session_id=session_id))
 
 
 @app.route("/api/execute_parallel", methods=["POST"])
@@ -724,6 +707,7 @@ def execute_parallel():
     """Run multiple cells concurrently across the cluster (and/or locally)."""
     data = request.get_json() or {}
     cell_specs = data.get("cells") or []
+    session_id = data.get("sessionId") or "default"
     if not cell_specs:
         return jsonify({"error": "cells array is required"}), 400
 
@@ -736,7 +720,7 @@ def execute_parallel():
         task_id = spec.get("taskId") or str(uuid.uuid4())
         code = spec.get("code", "")
         if node_id == "current":
-            results[idx] = {**_execute_local_code(code, task_id), "cellId": spec.get("cellId")}
+            results[idx] = {**_execute_local_code(code, task_id, session_id=session_id), "cellId": spec.get("cellId")}
         else:
             remote_indices.append(idx)
             remote_tasks.append(
@@ -786,6 +770,7 @@ def execute_parallel():
 def interrupt_code(node_id):
     data = request.get_json(silent=True) or {}
     task_id = data.get("taskId")
+    session_id = data.get("sessionId") or "default"
     if node_id != "current":
         target_node = "all" if node_id == "auto" and not task_id else node_id
         try:
@@ -799,7 +784,15 @@ def interrupt_code(node_id):
             return jsonify({"status": "sent"})
         except Exception as e:
             return jsonify({"error": f"CommServer Error: {str(e)}"}), 500
-    return jsonify({"error": "Cannot interrupt local execution via edge."}), 400
+    sess = kernel_manager.get_or_create(session_id)
+    interrupted = sess.interrupt()
+    return jsonify(
+        {
+            "status": "interrupted" if interrupted else "idle",
+            "interrupted": interrupted,
+            "sessionId": sess.session_id,
+        }
+    )
 
 
 @app.route("/api/interrupt/task/<task_id>", methods=["POST"])
@@ -819,16 +812,318 @@ def interrupt_task(task_id):
 
 @app.route("/api/kernel/restart", methods=["POST"])
 def restart_kernel():
-    _init_kernel_globals()
-    try:
-        requests.post(
-            f"{COMM_SERVER_URL}/kernel/reset",
-            headers=_comm_headers(),
-            timeout=5,
+    global _last_local_reset_ts
+    data = request.get_json(silent=True) or {}
+    session_id = data.get("sessionId") or "default"
+    if session_id == "default":
+        _last_local_reset_ts = time.time()
+    _init_kernel_globals(session_id)
+    if session_id == "default":
+        try:
+            requests.post(
+                f"{COMM_SERVER_URL}/kernel/reset",
+                headers=_comm_headers(),
+                timeout=5,
+            )
+        except Exception:
+            pass
+    return jsonify(
+        {
+            "status": "success",
+            "sessionId": session_id,
+            "message": "Local and cluster kernel state reset.",
+        }
+    )
+
+
+# ── Completion, Inspection, Variables, Kernelspecs, Sessions & Debugger ──────
+
+
+@app.route("/api/complete", methods=["POST"])
+def api_complete():
+    data = request.get_json(silent=True) or {}
+    code = data.get("code", "")
+    cursor_pos = data.get("cursorPos", len(code))
+    session_id = data.get("sessionId") or "default"
+    sess = kernel_manager.get_or_create(session_id)
+    return jsonify(sess.complete(code, cursor_pos))
+
+
+@app.route("/api/inspect", methods=["POST"])
+def api_inspect():
+    data = request.get_json(silent=True) or {}
+    code = data.get("code", "")
+    cursor_pos = data.get("cursorPos", len(code))
+    session_id = data.get("sessionId") or "default"
+    sess = kernel_manager.get_or_create(session_id)
+    return jsonify(sess.inspect_symbol(code, cursor_pos))
+
+
+@app.route("/api/variables", methods=["GET"])
+def api_variables():
+    session_id = request.args.get("sessionId") or "default"
+    sess = kernel_manager.get_or_create(session_id)
+    return jsonify({"sessionId": sess.session_id, "variables": sess.list_variables()})
+
+
+@app.route("/api/variables/<name>", methods=["DELETE"])
+def api_delete_variable(name):
+    session_id = request.args.get("sessionId") or "default"
+    sess = kernel_manager.get_or_create(session_id)
+    deleted = sess.delete_variable(name)
+    return jsonify({"deleted": deleted, "name": name})
+
+
+@app.route("/api/kernelspecs", methods=["GET"])
+def api_kernelspecs():
+    return jsonify({"kernelspecs": discover_kernelspecs()})
+
+
+@app.route("/api/sessions", methods=["GET", "POST"])
+def api_sessions():
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        sess = kernel_manager.create_session(
+            name=data.get("name", "Untitled.ipynb"),
+            kernel_name=data.get("kernelName", "python3"),
         )
-    except Exception:
-        pass
-    return jsonify({"status": "success", "message": "Local and cluster kernel state reset."})
+        return jsonify({"session": sess.to_dict()}), 201
+    return jsonify({"sessions": kernel_manager.list_sessions()})
+
+
+@app.route("/api/sessions/<session_id>", methods=["DELETE"])
+def api_delete_session(session_id):
+    ok = kernel_manager.delete_session(session_id)
+    return jsonify({"deleted": ok, "sessionId": session_id})
+
+
+@app.route("/api/sessions/<session_id>/kernel", methods=["POST"])
+def api_switch_kernel(session_id):
+    data = request.get_json(silent=True) or {}
+    kernel_name = data.get("kernelName", "python3")
+    sess = kernel_manager.switch_kernel(session_id, kernel_name)
+    return jsonify({"session": sess.to_dict()})
+
+
+@app.route("/api/debug/start", methods=["POST"])
+def api_debug_start():
+    data = request.get_json(silent=True) or {}
+    session_id = data.get("sessionId") or "default"
+    code = data.get("code", "")
+    breakpoints = data.get("breakpoints") or []
+    sess = kernel_manager.get_or_create(session_id)
+    return jsonify(sess.start_debug(code, breakpoints))
+
+
+@app.route("/api/debug/command", methods=["POST"])
+def api_debug_command():
+    data = request.get_json(silent=True) or {}
+    session_id = data.get("sessionId") or "default"
+    cmd = data.get("command", "step_over")
+    sess = kernel_manager.get_or_create(session_id)
+    return jsonify(sess.debug_command(cmd))
+
+
+@app.route("/api/debug/state", methods=["GET"])
+def api_debug_state():
+    session_id = request.args.get("sessionId") or "default"
+    sess = kernel_manager.get_or_create(session_id)
+    if not sess.active_debugger:
+        return jsonify({"paused": False, "finished": True, "line": None, "stack": [], "locals": []})
+    return jsonify(sess.active_debugger.get_state())
+
+
+@app.route("/api/debug/stop", methods=["POST"])
+def api_debug_stop():
+    data = request.get_json(silent=True) or {}
+    session_id = data.get("sessionId") or "default"
+    sess = kernel_manager.get_or_create(session_id)
+    sess.stop_debug()
+    return jsonify({"status": "stopped"})
+
+
+# ── Workspace File Browser, Checkpoints, Export & Integrated Terminal ────────
+
+
+@app.route("/api/files", methods=["GET", "DELETE"])
+def api_files():
+    rel_path = request.args.get("path", "")
+    try:
+        if request.method == "DELETE":
+            return jsonify(workspace_manager.delete_entry(rel_path))
+        return jsonify(workspace_manager.list_dir(rel_path))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+
+
+@app.route("/api/files/content", methods=["GET", "PUT"])
+def api_file_content():
+    try:
+        if request.method == "PUT":
+            data = request.get_json(silent=True) or {}
+            return jsonify(workspace_manager.write_file(data.get("path", ""), data.get("content", "")))
+        rel_path = request.args.get("path", "")
+        return jsonify(workspace_manager.read_file(rel_path))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+
+
+@app.route("/api/files/create", methods=["POST"])
+def api_file_create():
+    data = request.get_json(silent=True) or {}
+    try:
+        res = workspace_manager.create_entry(
+            data.get("path", ""), data.get("name", ""), data.get("kind", "file")
+        )
+        return jsonify(res), 201
+    except FileExistsError as e:
+        return jsonify({"error": str(e)}), 409
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/files/rename", methods=["POST"])
+def api_file_rename():
+    data = request.get_json(silent=True) or {}
+    try:
+        return jsonify(workspace_manager.rename_entry(data.get("path", ""), data.get("newName", "")))
+    except FileExistsError as e:
+        return jsonify({"error": str(e)}), 409
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/files/upload", methods=["POST"])
+def api_file_upload():
+    parent_path = request.form.get("path", "")
+    uploaded = request.files.get("file")
+    if uploaded is None or not uploaded.filename:
+        return jsonify({"error": "No file provided"}), 400
+    try:
+        res = workspace_manager.save_upload(parent_path, uploaded.filename, uploaded.read())
+        return jsonify(res), 201
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/checkpoints", methods=["GET", "POST"])
+def api_checkpoints():
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        rec = workspace_manager.create_checkpoint(
+            data.get("notebookKey", "Untitled.ipynb"),
+            data.get("notebook") or {},
+            label=data.get("label"),
+        )
+        return jsonify({"checkpoint": rec}), 201
+    nb_key = request.args.get("notebookKey", "Untitled.ipynb")
+    return jsonify({"checkpoints": workspace_manager.list_checkpoints(nb_key)})
+
+
+@app.route("/api/checkpoints/restore", methods=["POST"])
+def api_checkpoint_restore():
+    data = request.get_json(silent=True) or {}
+    try:
+        rec = workspace_manager.get_checkpoint(
+            data.get("notebookKey", "Untitled.ipynb"), data.get("id", "")
+        )
+        return jsonify({"checkpoint": rec})
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+
+
+@app.route("/api/checkpoints/<cp_id>", methods=["DELETE"])
+def api_checkpoint_delete(cp_id):
+    nb_key = request.args.get("notebookKey", "Untitled.ipynb")
+    try:
+        return jsonify(workspace_manager.delete_checkpoint(nb_key, cp_id))
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+
+
+@app.route("/api/export", methods=["POST"])
+def api_export():
+    data = request.get_json(silent=True) or {}
+    fmt = data.get("format", "html")
+    title = data.get("title", "Notebook")
+    notebook = data.get("notebook") or {}
+    result = export_notebook(notebook, fmt=fmt, title=title)
+    return jsonify(result)
+
+
+@app.route("/api/terminal/cwd", methods=["GET"])
+def api_terminal_cwd():
+    return jsonify({"cwd": terminal_session.cwd})
+
+
+@app.route("/api/terminal/exec", methods=["POST"])
+def api_terminal_exec():
+    data = request.get_json(silent=True) or {}
+    command = data.get("command", "")
+    timeout = float(data.get("timeout", 30.0))
+    return jsonify(terminal_session.execute(command, timeout=min(max(timeout, 1.0), 120.0)))
+
+
+@app.route("/api/terminal/interrupt", methods=["POST"])
+def api_terminal_interrupt():
+    return jsonify({"interrupted": terminal_session.interrupt()})
+
+
+@app.route("/api/workspace/root", methods=["GET", "POST"])
+def api_workspace_root():
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        try:
+            new_root = workspace_manager.set_root(data.get("path", ""))
+            terminal_session.set_cwd(new_root)
+            return jsonify({"root": new_root, "cwd": terminal_session.cwd})
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        except FileNotFoundError as e:
+            return jsonify({"error": str(e)}), 404
+    return jsonify({"root": workspace_manager.root, "cwd": terminal_session.cwd})
+
+
+@app.route("/api/app/shutdown", methods=["POST"])
+def api_app_shutdown():
+    """Gracefully shut down local desktop app servers (CommServer + Notebook Engine)."""
+    if app.config.get("TESTING"):
+        return jsonify({"status": "shutting_down", "testing": True})
+
+    runtime_file = os.getenv("CF_RUNTIME_FILE", "").strip()
+
+    def _do_shutdown():
+        time.sleep(0.35)
+        _clear_globals_cache()
+        if runtime_file and os.path.isfile(runtime_file):
+            try:
+                with open(runtime_file, "r", encoding="utf-8") as fh:
+                    rt = json.load(fh)
+                comm_pid = rt.get("commPid")
+                if comm_pid and int(comm_pid) != os.getpid():
+                    try:
+                        import psutil
+
+                        p = psutil.Process(int(comm_pid))
+                        for child in p.children(recursive=True):
+                            child.terminate()
+                        p.terminate()
+                    except Exception:
+                        pass
+                try:
+                    os.remove(runtime_file)
+                except OSError:
+                    pass
+            except Exception:
+                pass
+        os._exit(0)
+
+    threading.Thread(target=_do_shutdown, daemon=True).start()
+    return jsonify({"status": "shutting_down"})
 
 
 @app.route("/api/poll_input", methods=["GET"])
