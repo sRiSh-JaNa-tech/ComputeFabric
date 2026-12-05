@@ -74,6 +74,22 @@ docker compose -f docker-compose.worker.yml up --build -d
 
 ---
 
+## Repository Structure
+
+```text
+ComputeFabric/
+├── comm_server/            # Node.js coordinator, gateway proxy & SQLite store
+├── ComputeFabricNotebook/  # Flask/Waitress notebook backend, kernel & workbench UI
+├── ComputeAgent/           # Worker runtime, watchdog supervisor & cf-cloud-worker CLI
+├── computefabric_app/      # Native local Chrome desktop launcher & shortcut installer
+├── examples/               # Sample notebooks and benchmark scripts
+├── scripts/                # Setup and helper scripts (e.g. setup_desktop_app.ps1)
+├── tests/                  # Backend, launcher, multi-Head discovery & browser E2E tests
+└── docker-compose.*.yml    # Head, worker, cloud, and GPU Compose definitions
+```
+
+---
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).

@@ -19,13 +19,11 @@ import time
 import unittest
 import urllib.parse
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-AGENT_SRC = os.path.join(REPO_ROOT, "ComputeAgent", "src")
-for p in (REPO_ROOT, AGENT_SRC):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
 
-import agent as cf_agent  # noqa: E402
+from ComputeAgent.src import agent as cf_agent  # noqa: E402
 from computefabric_app.launcher import start_app, stop_app  # noqa: E402
 
 

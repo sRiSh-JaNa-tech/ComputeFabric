@@ -52,7 +52,7 @@
   - Persists runtime metadata (`publicPort`, `commPort`, `notebookPort`, PIDs, `workspaceDir`) in `%LOCALAPPDATA%\ComputeFabric\runtime.json` (macOS/Linux XDG equivalents) alongside `computefabric.db`, checkpoints, and `logs/`.
   - Probes `/health` on launch: if already running, immediately opens Google Chrome to the active URL without spawning duplicate processes; otherwise starts `comm_server` + `ComputeFabricNotebook` silently (`CREATE_NO_WINDOW | DETACHED_PROCESS` on Windows) with `ENABLE_LAN_DISCOVERY=true`, waits for `/health`, and launches Google Chrome (normal tab by default, optional `--app-window` frameless mode).
 - **Desktop & Start Menu Icons**:
-  - [computefabric_app/install_shortcut.py](computefabric_app/install_shortcut.py) and [setup_desktop_app.ps1](setup_desktop_app.ps1) create `ComputeFabric Notebook.lnk` on the Windows Desktop and Start Menu (running `pythonw.exe -m computefabric_app start` with [favicon.ico](ComputeFabricNotebook/static/images/favicon.ico)), plus `.desktop` (Linux) and `.command` (macOS) support.
+  - [computefabric_app/install_shortcut.py](computefabric_app/install_shortcut.py) and [scripts/setup_desktop_app.ps1](scripts/setup_desktop_app.ps1) create `ComputeFabric Notebook.lnk` on the Windows Desktop and Start Menu (running `pythonw.exe -m computefabric_app start` with [favicon.ico](ComputeFabricNotebook/static/images/favicon.ico)), plus `.desktop` (Linux) and `.command` (macOS) support.
   - Graceful server shutdown is available via `python -m computefabric_app stop` or **File → Shut Down Server** (`POST /api/app/shutdown`).
 
 ---
@@ -127,14 +127,14 @@
 
 ## 3. Sample Benchmarks & Automated Test Suites
 
-- **Benchmark & Sample Notebooks**:
-  - [heavy_cluster_benchmark.ipynb](heavy_cluster_benchmark.ipynb): 5-stage LAN + Cloud multi-node benchmark (16-shard SVD/Gram profiling, 24-trial × 5-fold CV grid = 120 fits, 4-node concurrent RF/ExtraTrees/XGBoost/MLP ensemble + 3-panel plot, 24-task dense BLAS/QR burst, and standalone `Auto` Monte Carlo + spectral gap).
-  - [train_penguins_sns.py](train_penguins_sns.py) & [train_penguins_sns.ipynb](train_penguins_sns.ipynb): Multi-target ML workflow on `seaborn`'s `penguins` dataset.
-- **Automated Test Suites (`ComputeFabricNotebook/tests/`)**:
-  - [test_jupyter_features.py](ComputeFabricNotebook/tests/test_jupyter_features.py): 11 backend API & kernel tests (execution/ANSI/CR, local `KeyboardInterrupt`, autocomplete & inspection, Pandas/HTML/LaTeX/Markdown/SVG/JSON/plot MIME capture, multi-session isolation/kernelspecs/variables, breakpoint step debugger, workspace CRUD/upload/path-traversal guard, checkpoints, 5-format export, stateful terminal, workspace root switch & shutdown).
-  - [test_app_launcher.py](ComputeFabricNotebook/tests/test_app_launcher.py): 3 desktop launcher lifecycle tests (collision-free port fallback, cold start/single-instance reuse/clean stop, Chrome binary detection).
-  - [test_multihead_discovery.py](ComputeFabricNotebook/tests/test_multihead_discovery.py): 3 multi-Head token-matched discovery tests (3 competing HTTP Heads + zero plaintext secret leakage, 2 competing UDP Heads where wrong-token replies first, live `comm_server` `/_cf/discover` match vs mismatch).
-  - [browser_e2e_suite.js](ComputeFabricNotebook/tests/browser_e2e_suite.js): 10-suite live Chrome DOM end-to-end test covering all frontend workbench features.
+- **Benchmark & Sample Notebooks (`examples/`)**:
+  - [examples/heavy_cluster_benchmark.ipynb](examples/heavy_cluster_benchmark.ipynb): 5-stage LAN + Cloud multi-node benchmark (16-shard SVD/Gram profiling, 24-trial × 5-fold CV grid = 120 fits, 4-node concurrent RF/ExtraTrees/XGBoost/MLP ensemble + 3-panel plot, 24-task dense BLAS/QR burst, and standalone `Auto` Monte Carlo + spectral gap).
+  - [examples/train_penguins_sns.py](examples/train_penguins_sns.py) & [examples/train_penguins_sns.ipynb](examples/train_penguins_sns.ipynb): Multi-target ML workflow on `seaborn`'s `penguins` dataset.
+- **Automated Test Suites (`tests/`)**:
+  - [tests/test_jupyter_features.py](tests/test_jupyter_features.py): 11 backend API & kernel tests (execution/ANSI/CR, local `KeyboardInterrupt`, autocomplete & inspection, Pandas/HTML/LaTeX/Markdown/SVG/JSON/plot MIME capture, multi-session isolation/kernelspecs/variables, breakpoint step debugger, workspace CRUD/upload/path-traversal guard, checkpoints, 5-format export, stateful terminal, workspace root switch & shutdown).
+  - [tests/test_app_launcher.py](tests/test_app_launcher.py): 3 desktop launcher lifecycle tests (collision-free port fallback, cold start/single-instance reuse/clean stop, Chrome binary detection).
+  - [tests/test_multihead_discovery.py](tests/test_multihead_discovery.py): 3 multi-Head token-matched discovery tests (3 competing HTTP Heads + zero plaintext secret leakage, 2 competing UDP Heads where wrong-token replies first, live `comm_server` `/_cf/discover` match vs mismatch).
+  - [tests/browser_e2e_suite.js](tests/browser_e2e_suite.js): 10-suite live Chrome DOM end-to-end test covering all frontend workbench features.
 
 ---
 
