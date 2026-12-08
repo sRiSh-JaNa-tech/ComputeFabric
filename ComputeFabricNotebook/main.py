@@ -11,13 +11,14 @@ import types
 
 import cloudpickle
 import websocket
+from flask import send_file
 from IPython.core.interactiveshell import InteractiveShell
 from traitlets.config import Config
 
 from cf_runtime import ComputeFabricRuntime
 from imports import *
 from kernel_manager import KernelManager, discover_kernelspecs
-from workspace_manager import TerminalSession, WorkspaceManager, export_notebook
+from workspace_manager import TerminalSession, WorkspaceManager, browse_host_directories, export_notebook
 
 load_dotenv()
 
@@ -600,22 +601,24 @@ def api_available():
         return jsonify({"status": "error", "agents": [], "error": str(e)}), 502
 
 
-def _proxy_comm(method: str, path: str, payload=None, timeout: float = 10):
+def _proxy_comm(method: str, path: str, payload=None, *, params=None, json_body=None, timeout: float = 10):
+    body_to_send = json_body if json_body is not None else payload
     try:
         resp = requests.request(
             method,
             f"{COMM_SERVER_URL}{path}",
             headers=_comm_headers(),
-            json=payload,
+            params=params,
+            json=body_to_send,
             timeout=timeout,
         )
         try:
             body = resp.json()
         except Exception:
-            body = {"error": resp.text}
+            body = {"status": "error", "error": resp.text}
         return jsonify(body), resp.status_code
     except Exception as e:
-        return jsonify({"status": "error", "error": str(e)}), 502
+        return jsonify({"status": "error", "error": f"CommServer unavailable: {e}"}), 502
 
 
 @app.route("/api/cloud-nodes", methods=["GET", "POST"])
@@ -1010,6 +1013,40 @@ def api_file_upload():
         return jsonify({"error": str(e)}), 400
 
 
+@app.route("/api/files/move", methods=["POST"])
+def api_file_move():
+    data = request.get_json(silent=True) or {}
+    try:
+        return jsonify(workspace_manager.move_entry(data.get("src", ""), data.get("dst", "")))
+    except FileExistsError as e:
+        return jsonify({"error": str(e)}), 409
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/files/copy", methods=["POST"])
+def api_file_copy():
+    data = request.get_json(silent=True) or {}
+    try:
+        return jsonify(workspace_manager.copy_entry(data.get("src", ""), data.get("dst", ""))), 201
+    except FileExistsError as e:
+        return jsonify({"error": str(e)}), 409
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/files/download", methods=["GET"])
+def api_file_download():
+    rel_path = request.args.get("path", "")
+    try:
+        target = workspace_manager._safe_path(rel_path)
+        if not os.path.isfile(target):
+            return jsonify({"error": f"File not found: {rel_path}"}), 404
+        return send_file(target, as_attachment=True, download_name=os.path.basename(target))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
 @app.route("/api/checkpoints", methods=["GET", "POST"])
 def api_checkpoints():
     if request.method == "POST":
@@ -1057,7 +1094,27 @@ def api_export():
 
 @app.route("/api/terminal/cwd", methods=["GET"])
 def api_terminal_cwd():
-    return jsonify({"cwd": terminal_session.cwd})
+    return jsonify({"cwd": terminal_session.cwd, "root": workspace_manager.root})
+
+
+@app.route("/api/terminal/cd", methods=["POST"])
+def api_terminal_cd():
+    data = request.get_json(silent=True) or {}
+    rel_path = data.get("path", "")
+    try:
+        target = workspace_manager._safe_path(rel_path) if rel_path else workspace_manager.root
+        if not os.path.isdir(target):
+            return jsonify({"error": f"Directory not found: {rel_path}"}), 404
+        cwd = terminal_session.set_cwd(target, update_root=False)
+        return jsonify({"cwd": cwd, "root": workspace_manager.root})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/terminal/complete", methods=["POST"])
+def api_terminal_complete():
+    data = request.get_json(silent=True) or {}
+    return jsonify(terminal_session.complete(data.get("line", "")))
 
 
 @app.route("/api/terminal/exec", methods=["POST"])
@@ -1086,6 +1143,156 @@ def api_workspace_root():
         except FileNotFoundError as e:
             return jsonify({"error": str(e)}), 404
     return jsonify({"root": workspace_manager.root, "cwd": terminal_session.cwd})
+
+
+@app.route("/api/fs/browse", methods=["GET"])
+def api_fs_browse():
+    raw_path = request.args.get("path", "") or workspace_manager.root
+    include_hidden = request.args.get("hidden", "false").lower() == "true"
+    try:
+        return jsonify(browse_host_directories(raw_path, include_hidden=include_hidden))
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+
+
+# ── Patch Manager Proxy Endpoints ───────────────────────────────────────────
+
+
+@app.route("/api/patch/baselines", methods=["GET", "POST"])
+def api_patch_baselines():
+    if request.method == "POST":
+        return _proxy_comm("POST", "/patch/baselines", json_body=request.get_json(silent=True) or {})
+    return _proxy_comm("GET", "/patch/baselines")
+
+
+@app.route("/api/patch/baselines/<baseline_id>", methods=["DELETE"])
+def api_patch_baseline_delete(baseline_id):
+    import urllib.parse
+
+    return _proxy_comm("DELETE", f"/patch/baselines/{urllib.parse.quote(baseline_id, safe='')}")
+
+
+@app.route("/api/patch/compliance", methods=["GET"])
+def api_patch_compliance():
+    head_py = f"{sys.version_info.major}.{sys.version_info.minor}"
+    return _proxy_comm("GET", "/patch/compliance", params={"headPythonMinor": head_py}, timeout=45)
+
+
+@app.route("/api/patch/apply", methods=["POST"])
+def api_patch_apply():
+    body = request.get_json(silent=True) or {}
+    return _proxy_comm("POST", "/patch/apply", json_body=body, timeout=240)
+
+
+@app.route("/api/patch/runs", methods=["GET"])
+def api_patch_runs():
+    limit = request.args.get("limit", "25")
+    return _proxy_comm("GET", "/patch/runs", params={"limit": limit})
+
+
+@app.route("/api/patch/rollback/<run_id>", methods=["POST"])
+def api_patch_rollback(run_id):
+    import urllib.parse
+
+    return _proxy_comm("POST", f"/patch/rollback/{urllib.parse.quote(run_id, safe='')}", timeout=240)
+
+
+# ── Systems Manager Proxy Endpoints ─────────────────────────────────────────
+
+
+@app.route("/api/ssm/inventory", methods=["GET"])
+def api_ssm_inventory():
+    return _proxy_comm("GET", "/ssm/inventory")
+
+
+@app.route("/api/ssm/nodes/<node_id>/tags", methods=["POST"])
+def api_ssm_node_tags(node_id):
+    import urllib.parse
+
+    return _proxy_comm(
+        "POST",
+        f"/ssm/nodes/{urllib.parse.quote(node_id, safe='')}/tags",
+        json_body=request.get_json(silent=True) or {},
+    )
+
+
+@app.route("/api/ssm/nodes/<node_id>/drain", methods=["POST"])
+def api_ssm_node_drain(node_id):
+    import urllib.parse
+
+    return _proxy_comm(
+        "POST",
+        f"/ssm/nodes/{urllib.parse.quote(node_id, safe='')}/drain",
+        json_body=request.get_json(silent=True) or {},
+    )
+
+
+@app.route("/api/ssm/nodes/<node_id>/action", methods=["POST"])
+def api_ssm_node_action(node_id):
+    import urllib.parse
+
+    return _proxy_comm(
+        "POST",
+        f"/ssm/nodes/{urllib.parse.quote(node_id, safe='')}/action",
+        json_body=request.get_json(silent=True) or {},
+        timeout=45,
+    )
+
+
+@app.route("/api/ssm/command", methods=["POST"])
+def api_ssm_command():
+    return _proxy_comm(
+        "POST",
+        "/ssm/command",
+        json_body=request.get_json(silent=True) or {},
+        timeout=135,
+    )
+
+
+@app.route("/api/ssm/commands", methods=["GET"])
+def api_ssm_commands():
+    limit = request.args.get("limit", "25")
+    return _proxy_comm("GET", "/ssm/commands", params={"limit": limit})
+
+
+@app.route("/api/ssm/params", methods=["GET", "POST", "DELETE"])
+def api_ssm_params():
+    if request.method == "POST":
+        return _proxy_comm("POST", "/ssm/params", json_body=request.get_json(silent=True) or {})
+    if request.method == "DELETE":
+        import urllib.parse
+
+        name = (request.args.get("name") or "").strip()
+        if not name:
+            return jsonify({"status": "error", "error": "name query parameter is required"}), 400
+        return _proxy_comm("DELETE", f"/ssm/params/{urllib.parse.quote(name, safe='')}")
+    return _proxy_comm("GET", "/ssm/params")
+
+
+@app.route("/api/ssm/params/value", methods=["GET"])
+def api_ssm_param_value_query():
+    import urllib.parse
+
+    name = (request.args.get("name") or "").strip()
+    if not name:
+        return jsonify({"status": "error", "error": "name query parameter is required"}), 400
+    return _proxy_comm("GET", f"/ssm/params/{urllib.parse.quote(name, safe='')}/value")
+
+
+@app.route("/api/ssm/params/<path:name>/value", methods=["GET"])
+def api_ssm_param_value(name):
+    import urllib.parse
+
+    return _proxy_comm("GET", f"/ssm/params/{urllib.parse.quote(name, safe='')}/value")
+
+
+@app.route("/api/ssm/params/<path:name>", methods=["DELETE"])
+def api_ssm_param_delete(name):
+    import urllib.parse
+
+    return _proxy_comm("DELETE", f"/ssm/params/{urllib.parse.quote(name, safe='')}")
 
 
 @app.route("/api/app/shutdown", methods=["POST"])

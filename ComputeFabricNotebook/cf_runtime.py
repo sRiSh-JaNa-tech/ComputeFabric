@@ -208,3 +208,27 @@ class ComputeFabricRuntime:
             flush=True,
         )
         return combined
+
+    def get_param(self, name: str, default=None):
+        """Fetch a Systems Manager parameter (decrypts secrets transparently on Head)."""
+        import urllib.parse
+
+        key = str(name or "").strip()
+        if not key:
+            return default
+        encoded = urllib.parse.quote(key, safe="")
+        try:
+            resp = requests.get(
+                f"{self.comm_server_url}/ssm/params/{encoded}/value",
+                headers=self._headers(),
+                timeout=10,
+            )
+            if resp.status_code == 404:
+                return default
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("found"):
+                return data.get("value")
+            return default
+        except Exception:
+            return default
