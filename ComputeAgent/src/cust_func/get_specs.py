@@ -204,6 +204,21 @@ def get_system_info():
             except Exception:
                 pass
 
+        runtime_data = {
+            "pythonVersion": platform.python_version(),
+            "pythonMinor": f"{os.sys.version_info.major}.{os.sys.version_info.minor}" if hasattr(os, "sys") else ".".join(platform.python_version().split(".")[:2]),
+            "runtimeType": "docker" if os.path.exists("/.dockerenv") else ("cloud-vm" if os.getenv("CF_NODE_ORIGIN") == "cloud" else "host"),
+        }
+        try:
+            try:
+                from ..ops_handlers import compute_agent_build_hash, AGENT_VERSION
+            except ImportError:
+                from ops_handlers import compute_agent_build_hash, AGENT_VERSION
+            runtime_data["agentVersion"] = AGENT_VERSION
+            runtime_data["agentBuildHash"] = compute_agent_build_hash()
+        except Exception:
+            pass
+
         return {
             "CPU": cpu_data,
             "RAM": mem_data,
@@ -211,6 +226,7 @@ def get_system_info():
             "OS": os_data,
             "GPU": gpu_data,
             "WiFi": wifi_data,
+            "Runtime": runtime_data,
         }
     except Exception as e:
         return {"error": str(e)}

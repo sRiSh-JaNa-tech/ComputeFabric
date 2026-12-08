@@ -21,10 +21,24 @@ try:
     from .cf_worker_runtime import WorkerComputeFabricRuntime
     from .dist_worker import run_distributed_callable
     from .imports import *
+    from .ops_handlers import (
+        UPDATE_EXIT_CODE,
+        handle_patch_apply,
+        handle_patch_scan,
+        handle_ssm_action,
+        handle_ssm_run,
+    )
 except ImportError:
     from cf_worker_runtime import WorkerComputeFabricRuntime
     from dist_worker import run_distributed_callable
     from imports import *
+    from ops_handlers import (
+        UPDATE_EXIT_CODE,
+        handle_patch_apply,
+        handle_patch_scan,
+        handle_ssm_action,
+        handle_ssm_run,
+    )
 
 load_dotenv()
 
@@ -1132,6 +1146,59 @@ def _dispatch_incoming_message(ws, message):
                 q = pending_rpcs.get(req_id)
             if q is not None:
                 q.put(data)
+            return
+
+        if msg_type in ("patch_scan", "patch_apply", "ssm_run", "ssm_action"):
+            req_id = data.get("requestId") or data.get("taskId")
+            payload = data.get("payload") or {}
+
+            def _trigger_hot_respawn():
+                agent_log("[Ops] Exiting with code 43 for supervisor hot-respawn...")
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+                os._exit(UPDATE_EXIT_CODE)
+
+            def _run_ops_msg():
+                try:
+                    if msg_type == "patch_scan":
+                        res = handle_patch_scan(started_at=STARTED_AT)
+                    elif msg_type == "patch_apply":
+                        effective_payload = dict(payload)
+                        if (
+                            effective_payload.get("mode") == "agent_update"
+                            and not effective_payload.get("bundleUrl")
+                            and not effective_payload.get("bundleBase64")
+                        ):
+                            srv = (state.server_url or "").strip()
+                            if srv.startswith("ws://") or srv.startswith("wss://"):
+                                http_base = ("https://" + srv[6:]) if srv.startswith("wss://") else ("http://" + srv[5:])
+                                bundle_path = effective_payload.get("bundlePath") or "/_cf/agent-bundle.tar.gz"
+                                effective_payload["bundleUrl"] = http_base.rstrip("/") + bundle_path
+                        res = handle_patch_apply(effective_payload, trigger_update_exit_cb=_trigger_hot_respawn)
+                    elif msg_type == "ssm_run":
+                        res = handle_ssm_run(payload)
+                    else:
+                        res = handle_ssm_action(payload, trigger_restart_cb=_trigger_hot_respawn, started_at=STARTED_AT)
+                except Exception as exc:
+                    res = {"ok": False, "error": str(exc)}
+                try:
+                    ws_send_json(
+                        ws,
+                        {
+                            "type": "ops_result",
+                            "requestId": req_id,
+                            "nodeId": NODE_ID,
+                            "nodeName": NODE_NAME,
+                            "opType": msg_type,
+                            "result": res,
+                        },
+                    )
+                except Exception as send_err:
+                    agent_log(f"[Ops] Failed to send ops_result ({msg_type}): {send_err}")
+
+            threading.Thread(target=_run_ops_msg, daemon=True).start()
             return
         if msg_type == "execute" and (data.get("payload") or {}).get("mode") in (
             "callable",

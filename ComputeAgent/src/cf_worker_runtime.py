@@ -63,6 +63,19 @@ class WorkerComputeFabricRuntime:
             )
         return summary
 
+    def get_param(self, name: str, default=None):
+        """Fetch a parameter or secret from ComputeFabric Systems Manager Parameter Store."""
+        key = str(name or "").strip()
+        if not key:
+            return default
+        try:
+            resp = self._rpc_call("get_param", {"name": key}, timeout=10)
+            if isinstance(resp, dict) and resp.get("found"):
+                return resp.get("value")
+            return default
+        except Exception:
+            return default
+
     def _execute_callable(self, fn, args, kwargs, target="auto", timeout=300):
         task_id = f"cf-submit-{uuid.uuid4().hex[:10]}"
         fn_source, fn_name = _extract_callable_source(fn)

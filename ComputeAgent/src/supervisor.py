@@ -1,12 +1,16 @@
 import json
 import os
+import secrets
 import signal
+import socket
+import string
 import subprocess
 import sys
 import time
 import urllib.request
 
 EVICT_EXIT_CODE = 42
+UPDATE_EXIT_CODE = 43
 
 
 def _log(msg: str):
@@ -52,6 +56,12 @@ def run_supervisor(extra_env: dict | None = None) -> int:
     if extra_env:
         env.update({k: str(v) for k, v in extra_env.items() if v is not None})
 
+    # Pin a stable CF_NODE_ID across hot-restarts (exit 43) and crash recoveries
+    if not env.get("CF_NODE_ID"):
+        node_name = env.get("CF_NODE_NAME") or socket.gethostname() or "worker"
+        suffix = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(6))
+        env["CF_NODE_ID"] = f"{node_name}-{suffix}"
+
     health_port = int(env.get("PORT", "5000"))
     backoff_s = 1
     restarts = 0
@@ -86,7 +96,11 @@ def run_supervisor(extra_env: dict | None = None) -> int:
             if rc is not None:
                 break
 
-            time.sleep(5)
+            try:
+                active_proc.wait(timeout=5)
+                break
+            except subprocess.TimeoutExpired:
+                pass
             if stop_requested or active_proc.poll() is not None:
                 break
 
@@ -116,6 +130,11 @@ def run_supervisor(extra_env: dict | None = None) -> int:
         if rc == EVICT_EXIT_CODE:
             _log("Worker was removed/blocked by Head (exit 42). Stopping supervisor.")
             return EVICT_EXIT_CODE
+        if rc == UPDATE_EXIT_CODE:
+            _log("Worker requested hot-update/restart (exit 43). Respawning immediately...")
+            backoff_s = 1
+            time.sleep(0.3)
+            continue
         if rc == 0 and not killed_for_hang:
             _log("Worker exited cleanly (exit 0).")
             return 0
