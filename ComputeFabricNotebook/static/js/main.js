@@ -1832,16 +1832,22 @@ function renderWorkerCard(agent, isOffline = false) {
     const gpus = specs.GPU || [];
 
     const maxConcurrent = agent.maxConcurrent || 1;
+    const isDraining = !isOffline && Boolean(agent.draining);
     let statusClass = 'idle';
     let statusLabel = `IDLE 0/${maxConcurrent}`;
     if (isOffline) {
         statusClass = agent.status === 'offline' ? 'offline' : 'reconnecting';
         const attempts = agent.retryAttempt ? ` #${agent.retryAttempt}` : '';
         statusLabel = agent.status === 'offline' ? 'OFFLINE' : `RETRYING${attempts}`;
+    } else if (isDraining) {
+        statusClass = 'reconnecting';
+        statusLabel = `DRAINING ${agent.activeTasks || 0}/${maxConcurrent}`;
     } else if ((agent.activeTasks || 0) > 0) {
         statusClass = 'busy';
         statusLabel = `BUSY ${agent.activeTasks}/${maxConcurrent}`;
     }
+    const rt = agent.runtime || specs.Runtime || null;
+    const nodeTags = Array.isArray(agent.tags) ? agent.tags : [];
 
     const origin = agent.origin === 'cloud' ? 'cloud' : 'lan';
     const originLabel = origin === 'cloud' ? 'CLOUD' : 'LAN';
@@ -1874,12 +1880,15 @@ function renderWorkerCard(agent, isOffline = false) {
                     <span class="worker-name">${safeName}</span>
                     <span class="worker-origin-tag ${origin}">${originLabel}</span>
                     ${gpus.length > 0 ? `<span class="worker-origin-tag gpu">${gpus.length} GPU</span>` : ''}
+                    ${rt && rt.pythonMinor ? `<span class="ops-mini-pill">Py ${escapeHtml(rt.pythonMinor)}</span>` : ''}
+                    ${nodeTags.map(t => `<span class="ops-mini-pill">@${escapeHtml(t)}</span>`).join('')}
                     <span class="worker-id">${safeId} &middot; ${escapeHtml(agent.ip || 'LAN')}</span>
                     <span class="worker-status-tag ${statusClass}">${statusLabel}</span>
                 </div>
                 <div class="worker-actions">
                     <span class="worker-ping">${isOffline ? 'Last' : 'Ping'} ${escapeHtml(lastSeen)}</span>
                     ${isOffline ? '' : `<button type="button" class="worker-run-btn" onclick="runRemoteOnNode('${safeId}')">Run Active Cell</button>`}
+                    ${isOffline ? '' : `<button type="button" class="worker-secondary-btn" onclick="opsToggleDrain('${safeId}', ${!isDraining})" title="${isDraining ? 'Resume scheduling tasks' : 'Drain worker (no new tasks)'}">${isDraining ? 'Resume' : 'Drain'}</button>`}
                     <button type="button" class="worker-reconnect-btn" onclick="reconnectClusterNode('${safeId}', '${safeName}')" title="Reconnect worker">Reconnect</button>
                     <button type="button" class="worker-remove-btn" onclick="removeClusterNode('${safeId}', '${safeName}', false)" title="Evict device from cluster">Remove</button>
                     <button type="button" class="worker-block-btn" onclick="removeClusterNode('${safeId}', '${safeName}', true)" title="Evict and block device from reconnecting">Block</button>
@@ -1915,19 +1924,10 @@ function renderWorkerCard(agent, isOffline = false) {
 }
 
 function showAgentsModal(agents, disconnected = [], cloudNodes = [], blockedNodes = []) {
-    const existing = document.getElementById('agents-modal');
-    if (existing) existing.remove();
-
     const totalCores = agents.reduce((sum, a) => sum + ((a.specs?.CPU?.physicalCores || a.specs?.CPU?.cores) || 0), 0);
     const totalGpus = agents.reduce((sum, a) => sum + ((a.specs?.GPU || []).length), 0);
     const totalFreeRamGb = (agents.reduce((sum, a) => sum + ((a.specs?.RAM?.free || 0) / (1024 ** 3)), 0)).toFixed(1);
-
-    const modal = document.createElement('div');
-    modal.id = 'agents-modal';
-    modal.className = 'modal-backdrop';
-    modal.addEventListener('click', (e) => {
-        if (e.target === modal) closeAgentsModal();
-    });
+    const subtitleText = `${agents.length} online${disconnected.length > 0 ? ` · ${disconnected.length} reconnecting` : ''}${totalGpus > 0 ? ` · ${totalGpus} GPU${totalGpus > 1 ? 's' : ''}` : ''}`;
 
     const pipCmd = 'pip install "git+https://github.com/sRiSh-JaNa-tech/ComputeFabric.git" && cf-cloud-worker run --mode server --listen-port 8765 --token computefabric-lan-secret';
     const showCloudPanel = cloudPanelOpen || (agents.length === 0 && disconnected.length === 0);
@@ -1996,20 +1996,51 @@ function showAgentsModal(agents, disconnected = [], cloudNodes = [], blockedNode
         `;
     }
 
+    // If modal is already open, update Cluster pane & header stats in-place so Patch/Systems tabs never flicker or lose typed input
+    const existing = document.getElementById('agents-modal');
+    if (existing) {
+        const subEl = existing.querySelector('.modal-subtitle');
+        if (subEl) subEl.textContent = subtitleText;
+        const statVals = existing.querySelectorAll('.modal-stats-strip .stat-value');
+        if (statVals.length >= 4) {
+            statVals[0].textContent = String(agents.length);
+            statVals[1].textContent = String(totalCores);
+            statVals[2].textContent = String(totalGpus);
+            statVals[3].textContent = `${totalFreeRamGb} GB`;
+        }
+        const clusterPane = existing.querySelector('#ops-pane-cluster');
+        if (clusterPane) {
+            clusterPane.innerHTML = `${cloudPanelHtml}${bodyHtml}${extraSectionsHtml}`;
+            return;
+        }
+        existing.remove();
+    }
+
+    const modal = document.createElement('div');
+    modal.id = 'agents-modal';
+    modal.className = 'modal-backdrop';
+    modal.addEventListener('click', (e) => {
+        if (e.target === modal) closeAgentsModal();
+    });
+
+    const activeTab = window.activeClusterModalTab || 'cluster';
+    const tabsBarHtml = typeof renderClusterModalTabsBar === 'function' ? renderClusterModalTabsBar(activeTab) : '';
+
     modal.innerHTML = `
-        <div class="modal-dialog" id="agents-modal-box" role="dialog" aria-modal="true" aria-label="Cluster Workers">
+        <div class="modal-dialog ops-modal-dialog" id="agents-modal-box" role="dialog" aria-modal="true" aria-label="Cluster, Patch & Systems Manager">
             <div class="modal-header">
                 <div class="modal-title-group">
-                    <h2 class="modal-title">Cluster Workers</h2>
-                    <span class="modal-subtitle">${agents.length} online${disconnected.length > 0 ? ` · ${disconnected.length} reconnecting` : ''}${totalGpus > 0 ? ` · ${totalGpus} GPU${totalGpus > 1 ? 's' : ''}` : ''}</span>
+                    <h2 class="modal-title">Cluster Management</h2>
+                    <span class="modal-subtitle">${subtitleText}</span>
                 </div>
                 <div class="modal-header-actions">
-                    <button type="button" class="worker-run-btn" onclick="toggleCloudAddPanel()">+ Add Cloud Server</button>
+                    <button type="button" class="worker-run-btn" onclick="switchClusterModalTab('cluster'); toggleCloudAddPanel();">+ Add Cloud Server</button>
                     <button type="button" class="icon-btn" onclick="closeAgentsModal()" aria-label="Close">
                         <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                     </button>
                 </div>
             </div>
+            ${tabsBarHtml}
             <div class="modal-stats-strip">
                 <div class="stat-cell">
                     <div class="stat-label">Workers</div>
@@ -2028,12 +2059,21 @@ function showAgentsModal(agents, disconnected = [], cloudNodes = [], blockedNode
                     <div class="stat-value">${totalFreeRamGb} GB</div>
                 </div>
             </div>
-            <div class="modal-body">${cloudPanelHtml}${bodyHtml}${extraSectionsHtml}</div>
+            <div class="modal-body">
+                <div id="ops-pane-cluster" class="ops-tab-pane ${activeTab === 'cluster' ? '' : 'hidden'}">${cloudPanelHtml}${bodyHtml}${extraSectionsHtml}</div>
+                <div id="ops-pane-patch" class="ops-tab-pane ${activeTab === 'patch' ? '' : 'hidden'}"></div>
+                <div id="ops-pane-systems" class="ops-tab-pane ${activeTab === 'systems' ? '' : 'hidden'}"></div>
+            </div>
         </div>
     `;
 
     document.body.appendChild(modal);
     requestAnimationFrame(() => modal.classList.add('open'));
+    if (activeTab === 'patch' && typeof loadPatchTabData === 'function') {
+        loadPatchTabData(false);
+    } else if (activeTab === 'systems' && typeof loadSystemsTabData === 'function') {
+        loadSystemsTabData();
+    }
 }
 
 function closeAgentsModal() {

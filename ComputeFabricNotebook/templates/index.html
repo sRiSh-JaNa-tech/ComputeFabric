@@ -24,7 +24,7 @@
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
 
-    <link rel="stylesheet" href="/static/css/style.css?v=20261204b">
+    <link rel="stylesheet" href="/static/css/style.css?v=20261208">
 </head>
 <body>
     <!-- Toast Stack -->
@@ -515,6 +515,9 @@
                         <button type="button" class="mini-icon-btn" onclick="triggerWorkspaceUpload()" aria-label="Upload File" title="Upload File">
                             <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
                         </button>
+                        <button type="button" class="mini-icon-btn" onclick="syncTerminalToWorkspaceFolder()" aria-label="Open Terminal in Folder" title="cd Terminal to This Folder">
+                            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                        </button>
                         <button type="button" class="mini-icon-btn" onclick="refreshFileBrowser()" aria-label="Refresh" title="Refresh">
                             <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
                         </button>
@@ -622,6 +625,7 @@
                         <code id="terminal-prompt-cwd">/workspace</code>
                     </span>
                     <div class="terminal-actions">
+                        <button type="button" class="mini-btn" onclick="resetTerminalToWorkspaceRoot()" title="cd back to workspace root">Workspace</button>
                         <button type="button" class="mini-btn" onclick="interruptTerminalCommand()">Interrupt</button>
                         <button type="button" class="mini-btn" onclick="clearTerminalOutput()">Clear</button>
                         <button type="button" class="mini-icon-btn" onclick="toggleTerminalDrawer(false)" aria-label="Close terminal" title="Close">
@@ -631,8 +635,8 @@
                 </div>
                 <div id="terminal-output" class="terminal-output"></div>
                 <div class="terminal-input-row">
-                    <span class="term-prompt">$</span>
-                    <input type="text" id="terminal-input" class="terminal-input" placeholder="Run shell command (e.g. ls, pwd, python --version)…" autocomplete="off" spellcheck="false" />
+                    <span class="term-prompt" id="terminal-input-prompt">/workspace $</span>
+                    <input type="text" id="terminal-input" class="terminal-input" placeholder="Command (ls, cd, mkdir -p, touch, mv, cp, rm -rf, Tab to complete)…" autocomplete="off" spellcheck="false" />
                 </div>
             </section>
         </div>
@@ -660,10 +664,11 @@
         </div>
     </footer>
 
-    <script src="/static/js/rich_output.js?v=20261204b"></script>
-    <script src="/static/js/main.js?v=20261204b"></script>
-    <script src="/static/js/jupyter_ux.js?v=20261204b"></script>
-    <script src="/static/js/workbench.js?v=20261204b"></script>
-    <script src="/static/js/getVersion.js?v=20261204b"></script>
+    <script src="/static/js/rich_output.js?v=20261208b"></script>
+    <script src="/static/js/ops_modal.js?v=20261208b"></script>
+    <script src="/static/js/main.js?v=20261208b"></script>
+    <script src="/static/js/jupyter_ux.js?v=20261208b"></script>
+    <script src="/static/js/workbench.js?v=20261208b"></script>
+    <script src="/static/js/getVersion.js?v=20261208b"></script>
 </body>
 </html>

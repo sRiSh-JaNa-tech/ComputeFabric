@@ -13,6 +13,9 @@ const CF_SVG_ICONS = {
     python: `<svg class="icon-xs file-svg-python" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><polyline points="10 13 8 15 10 17"/><polyline points="14 13 16 15 14 17"/></svg>`,
     file: `<svg class="icon-xs file-svg-generic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>`,
     split: `<svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>`,
+    copy: `<svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+    move: `<svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><polyline points="13 6 19 12 13 18"/></svg>`,
+    download: `<svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
     rename: `<svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`,
     close: `<svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
 };
@@ -145,14 +148,15 @@ async function refreshFileBrowser(path = currentWorkspacePath) {
         currentWorkspacePath = data.path || '';
         if (crumbEl) {
             const parts = currentWorkspacePath ? currentWorkspacePath.split('/') : [];
-            let html = `<button type="button" class="crumb-btn" onclick="refreshFileBrowser('')">workspace</button>`;
+            let html = `<button type="button" class="crumb-btn" data-drop-dir="" onclick="refreshFileBrowser('')">workspace</button>`;
             let acc = '';
             parts.forEach(part => {
                 acc = acc ? `${acc}/${part}` : part;
                 const safeAcc = escapeHtml(acc).replace(/'/g, "\\'");
-                html += `<span class="crumb-sep">/</span><button type="button" class="crumb-btn" onclick="refreshFileBrowser('${safeAcc}')">${escapeHtml(part)}</button>`;
+                html += `<span class="crumb-sep">/</span><button type="button" class="crumb-btn" data-drop-dir="${escapeHtml(acc)}" onclick="refreshFileBrowser('${safeAcc}')">${escapeHtml(part)}</button>`;
             });
             crumbEl.innerHTML = html;
+            crumbEl.querySelectorAll('[data-drop-dir]').forEach(btn => attachFileDropHandlers(btn, btn.dataset.dropDir));
         }
 
         const entries = data.entries || [];
@@ -174,7 +178,7 @@ async function refreshFileBrowser(path = currentWorkspacePath) {
                 ? `refreshFileBrowser('${safePath}')`
                 : `openWorkspaceFile('${safePath}')`;
             return `
-                <div class="file-row" data-path="${safePath}">
+                <div class="file-row" draggable="true" data-path="${escapeHtml(entry.path)}" data-type="${entry.type}">
                     <button type="button" class="file-row-main" onclick="${clickAction}" title="${safeName}">
                         <span class="file-icon">${icon}</span>
                         <span class="file-name">${safeName}</span>
@@ -182,12 +186,27 @@ async function refreshFileBrowser(path = currentWorkspacePath) {
                     </button>
                     <div class="file-row-actions">
                         ${entry.type === 'file' ? `<button type="button" class="mini-icon-btn" onclick="openWorkspaceFileInSplit('${safePath}', event)" aria-label="Open in Split View" title="Open in Split View">${CF_SVG_ICONS.split}</button>` : ''}
+                        ${entry.type === 'file' ? `<button type="button" class="mini-icon-btn" onclick="downloadWorkspaceEntry('${safePath}', event)" aria-label="Download" title="Download">${CF_SVG_ICONS.download}</button>` : ''}
+                        <button type="button" class="mini-icon-btn" onclick="copyWorkspaceEntryPrompt('${safePath}', event)" aria-label="Duplicate" title="Copy / Duplicate">${CF_SVG_ICONS.copy}</button>
+                        <button type="button" class="mini-icon-btn" onclick="moveWorkspaceEntryPrompt('${safePath}', event)" aria-label="Move" title="Move to…">${CF_SVG_ICONS.move}</button>
                         <button type="button" class="mini-icon-btn" onclick="promptRenameWorkspaceEntry('${safePath}', '${safeName.replace(/'/g, "\\'")}', event)" aria-label="Rename" title="Rename">${CF_SVG_ICONS.rename}</button>
                         <button type="button" class="mini-icon-btn danger" onclick="deleteWorkspaceEntry('${safePath}', event)" aria-label="Delete" title="Delete">${CF_SVG_ICONS.close}</button>
                     </div>
                 </div>
             `;
         }).join('');
+
+        listEl.querySelectorAll('.file-row').forEach(row => {
+            row.addEventListener('dragstart', (e) => {
+                e.dataTransfer.setData('text/cf-path', row.dataset.path || '');
+                e.dataTransfer.effectAllowed = 'move';
+                row.classList.add('dragging');
+            });
+            row.addEventListener('dragend', () => row.classList.remove('dragging'));
+            if (row.dataset.type === 'directory') {
+                attachFileDropHandlers(row, row.dataset.path || '');
+            }
+        });
     } catch (err) {
         listEl.innerHTML = `<div class="sidebar-empty">${escapeHtml(err.message)}</div>`;
     }
@@ -200,26 +219,149 @@ function formatFileSize(bytes) {
     return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
 
-async function promptCreateWorkspaceEntry(kind) {
-    const defaultName = kind === 'notebook' ? 'NewNotebook.ipynb' : (kind === 'folder' ? 'folder' : 'script.py');
-    const name = prompt(`Enter new ${kind} name:`, defaultName);
-    if (!name || !name.trim()) return;
-    try {
-        const res = await fetch('/api/files/create', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ path: currentWorkspacePath, name: name.trim(), kind }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Create failed');
-        showToast(`Created ${data.name}`, 'success');
-        await refreshFileBrowser(currentWorkspacePath);
-        if (kind === 'notebook' || kind === 'file') {
-            await openWorkspaceFile(data.path);
+function closeWorkbenchModal(id = 'workbench-modal') {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.classList.remove('open');
+    setTimeout(() => el.remove(), 170);
+}
+
+function openWorkbenchModal({ id = 'workbench-modal', title, subtitle = '', bodyHtml, footerHtml = '' }) {
+    const existing = document.getElementById(id);
+    if (existing) existing.remove();
+    const modal = document.createElement('div');
+    modal.id = id;
+    modal.className = 'modal-backdrop';
+    modal.addEventListener('click', (e) => {
+        if (e.target === modal) closeWorkbenchModal(id);
+    });
+    modal.innerHTML = `
+        <div class="modal-dialog wb-modal-dialog" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
+            <div class="modal-header">
+                <div class="modal-title-group">
+                    <h2 class="modal-title">${escapeHtml(title)}</h2>
+                    ${subtitle ? `<span class="modal-subtitle">${escapeHtml(subtitle)}</span>` : ''}
+                </div>
+                <button type="button" class="icon-btn" onclick="closeWorkbenchModal('${escapeHtml(id)}')" aria-label="Close">
+                    ${CF_SVG_ICONS.close}
+                </button>
+            </div>
+            <div class="modal-body wb-modal-body">${bodyHtml}</div>
+            ${footerHtml ? `<div class="wb-modal-footer">${footerHtml}</div>` : ''}
+        </div>
+    `;
+    const onEsc = (e) => {
+        if (e.key === 'Escape') {
+            document.removeEventListener('keydown', onEsc);
+            closeWorkbenchModal(id);
         }
-    } catch (err) {
-        showToast(err.message, 'error');
+    };
+    document.addEventListener('keydown', onEsc);
+    document.body.appendChild(modal);
+    requestAnimationFrame(() => modal.classList.add('open'));
+    return modal;
+}
+
+function showWorkbenchConfirm({ title, message, confirmLabel = 'Confirm', danger = false }) {
+    return new Promise((resolve) => {
+        const modal = openWorkbenchModal({
+            id: 'wb-confirm-modal',
+            title,
+            bodyHtml: `<p class="wb-confirm-msg">${escapeHtml(message)}</p>`,
+            footerHtml: `
+                <button type="button" class="worker-secondary-btn" id="wb-confirm-cancel">Cancel</button>
+                <button type="button" class="${danger ? 'worker-remove-btn' : 'worker-run-btn'}" id="wb-confirm-ok">${escapeHtml(confirmLabel)}</button>
+            `,
+        });
+        let settled = false;
+        const finish = (val) => {
+            if (settled) return;
+            settled = true;
+            closeWorkbenchModal('wb-confirm-modal');
+            resolve(val);
+        };
+        modal.querySelector('#wb-confirm-cancel')?.addEventListener('click', () => finish(false));
+        modal.querySelector('#wb-confirm-ok')?.addEventListener('click', () => finish(true));
+        modal.addEventListener('click', (e) => {
+            if (e.target === modal) finish(false);
+        });
+        modal.querySelector('#wb-confirm-ok')?.focus();
+    });
+}
+
+function promptCreateWorkspaceEntry(kind) {
+    const listEl = document.getElementById('file-browser-list');
+    if (!listEl) return;
+    if (!sidebarOpen || activeSidebarPanel !== 'files') {
+        openSidebarPanel('files');
     }
+    const prev = listEl.querySelector('.file-row-inline-create');
+    if (prev) prev.remove();
+
+    const emptyEl = listEl.querySelector('.sidebar-empty');
+    if (emptyEl) emptyEl.remove();
+
+    const defaultName = kind === 'notebook' ? 'NewNotebook.ipynb' : (kind === 'folder' ? 'new-folder' : 'script.py');
+    const icon = kind === 'folder' ? CF_SVG_ICONS.folder : (kind === 'notebook' ? CF_SVG_ICONS.notebook : CF_SVG_ICONS.file);
+
+    const row = document.createElement('div');
+    row.className = 'file-row file-row-inline-create';
+    row.innerHTML = `
+        <div class="file-row-main">
+            <span class="file-icon">${icon}</span>
+            <input type="text" class="file-inline-input" value="${escapeHtml(defaultName)}" aria-label="New ${escapeHtml(kind)} name" />
+        </div>
+    `;
+    listEl.prepend(row);
+    const input = row.querySelector('input');
+    input.focus();
+    const dotIdx = defaultName.lastIndexOf('.');
+    input.setSelectionRange(0, dotIdx > 0 ? dotIdx : defaultName.length);
+
+    let done = false;
+    const cancel = () => {
+        if (done) return;
+        done = true;
+        row.remove();
+        if (!listEl.children.length) refreshFileBrowser(currentWorkspacePath);
+    };
+    const commit = async () => {
+        if (done) return;
+        const name = input.value.trim();
+        if (!name) {
+            cancel();
+            return;
+        }
+        done = true;
+        try {
+            const res = await fetch('/api/files/create', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path: currentWorkspacePath, name, kind }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Create failed');
+            showToast(`Created ${data.name}`, 'success');
+            await refreshFileBrowser(currentWorkspacePath);
+            if (kind === 'notebook' || kind === 'file') {
+                await openWorkspaceFile(data.path);
+            }
+        } catch (err) {
+            row.remove();
+            showToast(err.message, 'error');
+        }
+    };
+
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            commit();
+        } else if (e.key === 'Escape') {
+            e.preventDefault();
+            cancel();
+        }
+    });
+    input.addEventListener('blur', () => cancel());
 }
 
 function triggerWorkspaceUpload() {
@@ -245,28 +387,74 @@ function triggerWorkspaceUpload() {
     input.click();
 }
 
-async function promptRenameWorkspaceEntry(relPath, currentName, event) {
+function promptRenameWorkspaceEntry(relPath, currentName, event) {
     if (event) event.stopPropagation();
-    const newName = prompt('Rename to:', currentName);
-    if (!newName || newName.trim() === currentName) return;
-    try {
-        const res = await fetch('/api/files/rename', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ path: relPath, newName: newName.trim() }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Rename failed');
-        showToast(`Renamed to ${data.name}`, 'success');
+    const listEl = document.getElementById('file-browser-list');
+    const row = Array.from(listEl?.querySelectorAll('.file-row') || []).find((r) => r.dataset.path === relPath);
+    const nameSpan = row?.querySelector('.file-name');
+    if (!row || !nameSpan) return;
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'file-inline-input';
+    input.value = currentName;
+    nameSpan.replaceWith(input);
+    input.focus();
+    const dotIdx = currentName.lastIndexOf('.');
+    input.setSelectionRange(0, dotIdx > 0 ? dotIdx : currentName.length);
+
+    let done = false;
+    const cancel = () => {
+        if (done) return;
+        done = true;
         refreshFileBrowser(currentWorkspacePath);
-    } catch (err) {
-        showToast(err.message, 'error');
-    }
+    };
+    const commit = async () => {
+        if (done) return;
+        const newName = input.value.trim();
+        if (!newName || newName === currentName) {
+            cancel();
+            return;
+        }
+        done = true;
+        try {
+            const res = await fetch('/api/files/rename', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path: relPath, newName }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Rename failed');
+            showToast(`Renamed to ${data.name}`, 'success');
+        } catch (err) {
+            showToast(err.message, 'error');
+        }
+        refreshFileBrowser(currentWorkspacePath);
+    };
+
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            commit();
+        } else if (e.key === 'Escape') {
+            e.preventDefault();
+            cancel();
+        }
+    });
+    input.addEventListener('blur', () => commit());
 }
 
 async function deleteWorkspaceEntry(relPath, event) {
     if (event) event.stopPropagation();
-    if (!confirm(`Delete "${relPath}" from workspace?`)) return;
+    const ok = await showWorkbenchConfirm({
+        title: 'Delete from Workspace',
+        message: `Delete "${relPath}" permanently?`,
+        confirmLabel: 'Delete',
+        danger: true,
+    });
+    if (!ok) return;
     try {
         const res = await fetch(`/api/files?path=${encodeURIComponent(relPath)}`, { method: 'DELETE' });
         const data = await res.json();
@@ -276,6 +464,139 @@ async function deleteWorkspaceEntry(relPath, event) {
     } catch (err) {
         showToast(err.message, 'error');
     }
+}
+
+function attachFileDropHandlers(targetEl, targetDir) {
+    targetEl.addEventListener('dragover', (e) => {
+        if (e.dataTransfer.types.includes('text/cf-path')) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            targetEl.classList.add('drop-target');
+        }
+    });
+    targetEl.addEventListener('dragleave', () => targetEl.classList.remove('drop-target'));
+    targetEl.addEventListener('drop', async (e) => {
+        targetEl.classList.remove('drop-target');
+        const srcPath = e.dataTransfer.getData('text/cf-path');
+        if (!srcPath || srcPath === targetDir) return;
+        e.preventDefault();
+        await moveWorkspaceEntry(srcPath, targetDir);
+    });
+}
+
+async function moveWorkspaceEntry(srcPath, dstPath) {
+    try {
+        const res = await fetch('/api/files/move', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ src: srcPath, dst: dstPath }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Move failed');
+        showToast(`Moved to ${data.path}`, 'success');
+        refreshFileBrowser(currentWorkspacePath);
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function openWorkspaceFolderPickerModal({ title, subtitle, initialPath = '', actionLabel, extraInputHtml = '', onConfirm }) {
+    let browseDir = initialPath || '';
+    const modal = openWorkbenchModal({
+        id: 'wb-ws-picker-modal',
+        title,
+        subtitle,
+        bodyHtml: `
+            <div class="wb-picker-crumb" id="wb-ws-crumb"></div>
+            <div class="wb-picker-list" id="wb-ws-dirs">Loading folders…</div>
+            ${extraInputHtml}
+        `,
+        footerHtml: `
+            <button type="button" class="worker-secondary-btn" onclick="closeWorkbenchModal('wb-ws-picker-modal')">Cancel</button>
+            <button type="button" class="worker-run-btn" id="wb-ws-confirm-btn">${escapeHtml(actionLabel)}</button>
+        `,
+    });
+
+    async function loadDir(rel) {
+        browseDir = rel || '';
+        const crumbEl = modal.querySelector('#wb-ws-crumb');
+        const listEl = modal.querySelector('#wb-ws-dirs');
+        const parts = browseDir ? browseDir.split('/') : [];
+        let crumbHtml = `<button type="button" class="crumb-btn" data-rel="">workspace</button>`;
+        let acc = '';
+        for (const p of parts) {
+            acc = acc ? `${acc}/${p}` : p;
+            crumbHtml += `<span class="crumb-sep">/</span><button type="button" class="crumb-btn" data-rel="${escapeHtml(acc)}">${escapeHtml(p)}</button>`;
+        }
+        crumbEl.innerHTML = crumbHtml;
+        crumbEl.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => loadDir(b.dataset.rel || '')));
+
+        try {
+            const res = await fetch(`/api/files?path=${encodeURIComponent(browseDir)}`);
+            const data = await res.json();
+            const dirs = (data.entries || []).filter((e) => e.type === 'directory');
+            listEl.innerHTML = dirs.length
+                ? dirs.map((d) => `
+                    <button type="button" class="wb-picker-row" data-rel="${escapeHtml(d.path)}">
+                        <span class="file-icon">${CF_SVG_ICONS.folder}</span>
+                        <span>${escapeHtml(d.name)}</span>
+                    </button>
+                `).join('')
+                : '<div class="sidebar-empty">No subfolders here.</div>';
+            listEl.querySelectorAll('.wb-picker-row').forEach((btn) => {
+                btn.addEventListener('click', () => loadDir(btn.dataset.rel || ''));
+            });
+        } catch {
+            listEl.innerHTML = '<div class="sidebar-empty">Could not load folders.</div>';
+        }
+    }
+
+    await loadDir(browseDir);
+    modal.querySelector('#wb-ws-confirm-btn')?.addEventListener('click', async () => {
+        await onConfirm(browseDir, modal);
+    });
+}
+
+async function moveWorkspaceEntryPrompt(relPath, event) {
+    if (event) event.stopPropagation();
+    const itemName = relPath.split('/').pop();
+    await openWorkspaceFolderPickerModal({
+        title: `Move "${itemName}"`,
+        subtitle: 'Select destination folder inside workspace',
+        initialPath: currentWorkspacePath,
+        actionLabel: 'Move Here',
+        onConfirm: async (destDir) => {
+            closeWorkbenchModal('wb-ws-picker-modal');
+            await moveWorkspaceEntry(relPath, destDir);
+        },
+    });
+}
+
+async function copyWorkspaceEntryPrompt(relPath, event) {
+    if (event) event.stopPropagation();
+    try {
+        const res = await fetch('/api/files/copy', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ src: relPath, dst: '' }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Copy failed');
+        showToast(`Created copy ${data.name}`, 'success');
+        refreshFileBrowser(currentWorkspacePath);
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+function downloadWorkspaceEntry(relPath, event) {
+    if (event) event.stopPropagation();
+    const a = document.createElement('a');
+    a.href = `/api/files/download?path=${encodeURIComponent(relPath)}`;
+    a.download = relPath.split('/').pop() || 'download';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
 }
 
 async function openWorkspaceFile(relPath) {
@@ -363,12 +684,33 @@ async function saveActiveNotebookToWorkspace() {
     let targetPath = tab.workspacePath;
     if (!targetPath) {
         const defaultName = currentFilename || 'Untitled.ipynb';
-        const entered = prompt('Save notebook path inside workspace:', currentWorkspacePath ? `${currentWorkspacePath}/${defaultName}` : defaultName);
-        if (!entered || !entered.trim()) return;
-        targetPath = entered.trim();
-        if (!targetPath.endsWith('.ipynb') && !targetPath.endsWith('.py')) targetPath += '.ipynb';
+        await openWorkspaceFolderPickerModal({
+            title: 'Save Notebook to Workspace',
+            subtitle: 'Choose a workspace folder and filename',
+            initialPath: currentWorkspacePath,
+            actionLabel: 'Save',
+            extraInputHtml: `
+                <div class="wb-save-field">
+                    <label class="form-label" for="wb-save-filename">Filename</label>
+                    <input type="text" id="wb-save-filename" class="cloud-input" value="${escapeHtml(defaultName)}" />
+                </div>
+            `,
+            onConfirm: async (destDir, modal) => {
+                let fname = (modal.querySelector('#wb-save-filename')?.value || '').trim();
+                if (!fname) return;
+                if (!fname.endsWith('.ipynb') && !fname.endsWith('.py')) fname += '.ipynb';
+                const fullRel = destDir ? `${destDir}/${fname}` : fname;
+                closeWorkbenchModal('wb-ws-picker-modal');
+                await commitNotebookSaveToWorkspace(tab, fullRel);
+            },
+        });
+        return;
     }
 
+    await commitNotebookSaveToWorkspace(tab, targetPath);
+}
+
+async function commitNotebookSaveToWorkspace(tab, targetPath) {
     const content = targetPath.endsWith('.py')
         ? buildPythonExportContent()
         : JSON.stringify(buildNotebookJsonObject(), null, 2);
@@ -961,14 +1303,55 @@ function toggleTerminalDrawer(forceState = null) {
     }
 }
 
+function updateTerminalPrompt(cwd) {
+    if (!cwd) return;
+    terminalCwd = cwd;
+    const promptEl = document.getElementById('terminal-prompt-cwd');
+    if (promptEl) promptEl.textContent = terminalCwd;
+    const inputPromptEl = document.getElementById('terminal-input-prompt');
+    if (inputPromptEl) {
+        const parts = terminalCwd.replace(/\\/g, '/').split('/').filter(Boolean);
+        const shortCwd = parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : terminalCwd;
+        inputPromptEl.textContent = `${shortCwd} $`;
+        inputPromptEl.title = terminalCwd;
+    }
+}
+
 async function fetchTerminalCwd() {
     try {
         const res = await fetch('/api/terminal/cwd');
         const data = await res.json();
+        if (data.cwd) updateTerminalPrompt(data.cwd);
+    } catch {}
+}
+
+async function resetTerminalToWorkspaceRoot() {
+    try {
+        const res = await fetch('/api/terminal/cd', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: '' }),
+        });
+        const data = await res.json();
         if (data.cwd) {
-            terminalCwd = data.cwd;
-            const promptEl = document.getElementById('terminal-prompt-cwd');
-            if (promptEl) promptEl.textContent = terminalCwd;
+            updateTerminalPrompt(data.cwd);
+            showToast(`Terminal cd → ${data.cwd}`, 'info');
+        }
+    } catch {}
+}
+
+async function syncTerminalToWorkspaceFolder() {
+    try {
+        const res = await fetch('/api/terminal/cd', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: currentWorkspacePath || '' }),
+        });
+        const data = await res.json();
+        if (data.cwd) {
+            updateTerminalPrompt(data.cwd);
+            if (!terminalOpen) toggleTerminalDrawer(true);
+            showToast(`Terminal cd → ${data.cwd}`, 'info');
         }
     } catch {}
 }
@@ -989,6 +1372,35 @@ function setupTerminalInput() {
             terminalHistory.push(cmd);
             terminalHistoryIdx = terminalHistory.length;
             await runTerminalCommand(cmd);
+        } else if (e.key === 'Tab') {
+            e.preventDefault();
+            try {
+                const res = await fetch('/api/terminal/complete', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ line: input.value }),
+                });
+                const data = await res.json();
+                if (typeof data.line === 'string') {
+                    input.value = data.line;
+                }
+                if (Array.isArray(data.matches) && data.matches.length > 1) {
+                    const out = document.getElementById('terminal-output');
+                    if (out) {
+                        const hint = document.createElement('div');
+                        hint.className = 'term-entry';
+                        hint.innerHTML = `<pre class="term-res term-muted">${escapeHtml(data.matches.join('  '))}</pre>`;
+                        out.appendChild(hint);
+                        out.scrollTop = out.scrollHeight;
+                    }
+                }
+            } catch {}
+        } else if (e.ctrlKey && e.key.toLowerCase() === 'l') {
+            e.preventDefault();
+            clearTerminalOutput();
+        } else if (e.ctrlKey && e.key.toLowerCase() === 'c' && input.selectionStart === input.selectionEnd) {
+            e.preventDefault();
+            await interruptTerminalCommand();
         } else if (e.key === 'ArrowUp') {
             e.preventDefault();
             if (terminalHistoryIdx > 0) {
@@ -1030,16 +1442,24 @@ async function runTerminalCommand(cmd) {
             body: JSON.stringify({ command: cmd }),
         });
         const data = await res.json();
-        if (data.cwd) {
-            terminalCwd = data.cwd;
-            const promptEl = document.getElementById('terminal-prompt-cwd');
-            if (promptEl) promptEl.textContent = terminalCwd;
-        }
+        if (data.cwd) updateTerminalPrompt(data.cwd);
         const combined = (data.stdout || '') + (data.stderr || '');
         const pre = entry.querySelector('.term-res');
         if (pre) {
-            pre.innerHTML = combined ? ansiToHtml(combined) : (data.exitCode === 0 ? '' : `Exited with code ${data.exitCode}`);
+            const firstWord = cmd.trim().split(/\s+/)[0].toLowerCase();
+            if (combined) {
+                pre.innerHTML = ansiToHtml(combined);
+            } else if (data.exitCode === 0 && (firstWord === 'ls' || firstWord === 'dir' || firstWord === 'll' || firstWord === 'la')) {
+                pre.innerHTML = '<span class="term-muted">(empty directory)</span>';
+            } else if (data.exitCode === 0) {
+                pre.innerHTML = '';
+            } else {
+                pre.textContent = `Exited with code ${data.exitCode}`;
+            }
             if (data.exitCode !== 0) pre.classList.add('term-err');
+        }
+        if (sidebarOpen && activeSidebarPanel === 'files') {
+            refreshFileBrowser(currentWorkspacePath);
         }
     } catch (err) {
         const pre = entry.querySelector('.term-res');
@@ -1057,36 +1477,106 @@ async function interruptTerminalCommand() {
 }
 
 async function promptSwitchWorkspaceRoot() {
+    let selectedPath = '';
     try {
         const curRes = await fetch('/api/workspace/root');
         const curData = await curRes.json();
-        const currentRoot = curData.root || '';
-        const nextRoot = prompt('Enter local workspace folder path:', currentRoot);
-        if (!nextRoot || nextRoot.trim() === currentRoot) return;
+        selectedPath = curData.root || '';
+    } catch {}
 
-        const res = await fetch('/api/workspace/root', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ path: nextRoot.trim() }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Could not switch workspace folder');
+    const modal = openWorkbenchModal({
+        id: 'wb-folder-browser-modal',
+        title: 'Open Workspace Folder',
+        subtitle: 'Browse and select a folder on this machine',
+        bodyHtml: `
+            <div class="wb-quick-roots" id="wb-fs-roots"></div>
+            <div class="wb-fs-nav">
+                <button type="button" class="mini-btn" id="wb-fs-up" title="Parent folder">Up</button>
+                <div class="wb-fs-current" id="wb-fs-current" title=""></div>
+            </div>
+            <div class="wb-picker-list" id="wb-fs-list">Loading folders…</div>
+        `,
+        footerHtml: `
+            <button type="button" class="worker-secondary-btn" onclick="closeWorkbenchModal('wb-folder-browser-modal')">Cancel</button>
+            <button type="button" class="worker-run-btn" id="wb-fs-open-btn">Open Folder</button>
+        `,
+    });
 
-        currentWorkspacePath = '';
-        terminalCwd = data.cwd || data.root;
-        const promptEl = document.getElementById('terminal-prompt-cwd');
-        if (promptEl) promptEl.textContent = terminalCwd;
-        showToast(`Workspace switched to ${data.root}`, 'success');
-        if (sidebarOpen && activeSidebarPanel === 'files') refreshFileBrowser('');
-    } catch (err) {
-        showToast(err.message, 'error');
+    async function loadHostDir(target) {
+        const listEl = modal.querySelector('#wb-fs-list');
+        const curEl = modal.querySelector('#wb-fs-current');
+        const rootsEl = modal.querySelector('#wb-fs-roots');
+        const upBtn = modal.querySelector('#wb-fs-up');
+        try {
+            const res = await fetch(`/api/fs/browse?path=${encodeURIComponent(target || '')}`);
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Cannot read directory');
+
+            selectedPath = data.current;
+            curEl.textContent = selectedPath;
+            curEl.title = selectedPath;
+            upBtn.disabled = !data.parent;
+            upBtn.onclick = () => data.parent && loadHostDir(data.parent);
+
+            if (rootsEl && !rootsEl.dataset.seeded) {
+                rootsEl.dataset.seeded = '1';
+                rootsEl.innerHTML = (data.roots || []).map((r) => `
+                    <button type="button" class="mini-btn" data-root="${escapeHtml(r.path)}">${escapeHtml(r.label)}</button>
+                `).join('');
+                rootsEl.querySelectorAll('button').forEach((b) => {
+                    b.addEventListener('click', () => loadHostDir(b.dataset.root));
+                });
+            }
+
+            const dirs = data.directories || [];
+            listEl.innerHTML = dirs.length
+                ? dirs.map((d) => `
+                    <button type="button" class="wb-picker-row" data-path="${escapeHtml(d.path)}">
+                        <span class="file-icon">${CF_SVG_ICONS.folder}</span>
+                        <span>${escapeHtml(d.name)}</span>
+                    </button>
+                `).join('')
+                : '<div class="sidebar-empty">No subfolders inside this directory.</div>';
+            listEl.querySelectorAll('.wb-picker-row').forEach((btn) => {
+                btn.addEventListener('click', () => loadHostDir(btn.dataset.path));
+            });
+        } catch (err) {
+            listEl.innerHTML = `<div class="sidebar-empty">${escapeHtml(err.message)}</div>`;
+        }
     }
+
+    await loadHostDir(selectedPath);
+
+    modal.querySelector('#wb-fs-open-btn')?.addEventListener('click', async () => {
+        if (!selectedPath) return;
+        try {
+            const res = await fetch('/api/workspace/root', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path: selectedPath }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Could not switch workspace folder');
+
+            closeWorkbenchModal('wb-folder-browser-modal');
+            currentWorkspacePath = '';
+            updateTerminalPrompt(data.cwd || data.root);
+            showToast(`Workspace switched to ${data.root}`, 'success');
+            if (sidebarOpen && activeSidebarPanel === 'files') refreshFileBrowser('');
+        } catch (err) {
+            showToast(err.message, 'error');
+        }
+    });
 }
 
 async function actionShutdownServer() {
-    if (!confirm('Shut down the local ComputeFabric Notebook & CommServer? Unsaved edits will be buffered in your browser tab.')) {
-        return;
-    }
+    const ok = await showWorkbenchConfirm({
+        title: 'Shut Down Server',
+        message: 'Shut down the local ComputeFabric Notebook & CommServer? Unsaved edits stay buffered in your browser tab.',
+        confirmLabel: 'Shut Down',
+        danger: true,
+    });
+    if (!ok) return;
     try {
         await fetch('/api/app/shutdown', { method: 'POST' });
         showToast('ComputeFabric server shutting down… You can close this tab.', 'info');
