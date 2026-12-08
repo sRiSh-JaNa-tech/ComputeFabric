@@ -245,6 +245,23 @@ class TestJupyterBackendFeatures(unittest.TestCase):
         dl = self.client.delete("/api/files?path=demo_dir/renamed.txt")
         self.assertEqual(dl.status_code, 200)
 
+        # Copy, move into folder, and download
+        cp = self.client.post("/api/files/copy", json={"src": "demo_dir/notes.csv", "dst": ""})
+        self.assertEqual(cp.status_code, 201)
+        self.assertEqual(cp.get_json()["path"], "demo_dir/notes_copy.csv")
+
+        sub_dir = self.client.post("/api/files/create", json={"path": "demo_dir", "name": "archive", "kind": "folder"})
+        self.assertEqual(sub_dir.status_code, 201)
+
+        mv = self.client.post("/api/files/move", json={"src": "demo_dir/notes_copy.csv", "dst": "demo_dir/archive"})
+        self.assertEqual(mv.status_code, 200)
+        self.assertEqual(mv.get_json()["path"], "demo_dir/archive/notes_copy.csv")
+
+        dl_file = self.client.get("/api/files/download?path=demo_dir/archive/notes_copy.csv")
+        self.assertEqual(dl_file.status_code, 200)
+        self.assertIn(b"col1,col2", dl_file.data)
+        dl_file.close()
+
     # ── 7. Checkpoints & Revision History ──────────────────────────────────
 
     def test_08_checkpoints_create_list_restore_delete(self):
@@ -313,12 +330,55 @@ class TestJupyterBackendFeatures(unittest.TestCase):
         # Move back to workspace root
         self.client.post("/api/terminal/exec", json={"command": "cd .."})
 
+    def test_12_terminal_file_manipulation_builtins_and_completion(self):
+        # Reset terminal cwd to test workspace
+        r_cd_root = self.client.post("/api/terminal/cd", json={"path": ""}).get_json()
+        self.assertEqual(os.path.realpath(r_cd_root["cwd"]), os.path.realpath(_TEST_WS))
+
+        # mkdir -p, cd, touch, && chaining
+        r1 = self.client.post("/api/terminal/exec", json={"command": "mkdir -p proj/sub && cd proj && touch a.txt b.txt"}).get_json()
+        self.assertEqual(r1["exitCode"], 0, r1)
+        self.assertTrue(r1["cwd"].endswith("proj"))
+
+        # Tab completion inside proj
+        comp = self.client.post("/api/terminal/complete", json={"line": "cat a."}).get_json()
+        self.assertEqual(comp["line"], "cat a.txt")
+
+        # ls -la lists created entries
+        r_ls = self.client.post("/api/terminal/exec", json={"command": "ls -la"}).get_json()
+        self.assertEqual(r_ls["exitCode"], 0)
+        self.assertIn("a.txt", r_ls["stdout"])
+        self.assertIn("sub/", r_ls["stdout"])
+
+        # cp, mv, cat, head, tail
+        self.client.put("/api/files/content", json={"path": "proj/a.txt", "content": "l1\nl2\nl3\n"})
+        r_cp = self.client.post("/api/terminal/exec", json={"command": "cp a.txt sub/ && mv b.txt sub/b_moved.txt"}).get_json()
+        self.assertEqual(r_cp["exitCode"], 0, r_cp)
+        r_head = self.client.post("/api/terminal/exec", json={"command": "head -n 2 sub/a.txt"}).get_json()
+        self.assertEqual(r_head["stdout"].strip(), "l1\nl2")
+        r_tail = self.client.post("/api/terminal/exec", json={"command": "tail -n 1 sub/a.txt"}).get_json()
+        self.assertEqual(r_tail["stdout"].strip(), "l3")
+
+        # cd - goes back and cd - returns; then rm -rf cleans up
+        self.client.post("/api/terminal/exec", json={"command": "cd sub"})
+        r_prev = self.client.post("/api/terminal/exec", json={"command": "cd -"}).get_json()
+        self.assertTrue(r_prev["cwd"].endswith("proj"))
+
+        r_rm = self.client.post("/api/terminal/exec", json={"command": "cd .. && rm -rf proj"}).get_json()
+        self.assertEqual(r_rm["exitCode"], 0, r_rm)
+        self.assertFalse(os.path.exists(os.path.join(_TEST_WS, "proj")))
+
     def test_11_workspace_root_switch_and_shutdown_route(self):
         sub = os.path.join(_TEST_WS, "switched_ws")
         os.makedirs(sub, exist_ok=True)
 
         cur = self.client.get("/api/workspace/root").get_json()
         self.assertEqual(os.path.realpath(cur["root"]), os.path.realpath(_TEST_WS))
+
+        br = self.client.get("/api/fs/browse").get_json()
+        self.assertEqual(os.path.realpath(br["current"]), os.path.realpath(_TEST_WS))
+        self.assertIn("switched_ws", [d["name"] for d in br["directories"]])
+        self.assertGreaterEqual(len(br["roots"]), 1)
 
         sw = self.client.post("/api/workspace/root", json={"path": sub})
         self.assertEqual(sw.status_code, 200)
