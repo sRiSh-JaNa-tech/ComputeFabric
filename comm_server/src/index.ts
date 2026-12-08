@@ -9,6 +9,7 @@ import cors from 'cors';
 
 import ITask from './schema/Task';
 import { SqliteStateStore } from './store/sqliteStore';
+import { buildAgentBundleTarGz, evaluateNodeCompliance } from './opsUtils';
 
 dotenv.config();
 
@@ -87,6 +88,16 @@ const pendingTasks = new Map<string, PendingTask>();
 const cloudReconnectTimers = new Map<string, NodeJS.Timeout>();
 const cloudRetryCounts = new Map<string, number>();
 const activeCloudSockets = new Map<string, WebSocket>();
+const drainingNodes = new Set<string>();
+
+interface PendingOp {
+  requestId: string;
+  nodeId: string;
+  resolve: (result: any) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+const pendingOps = new Map<string, PendingOp>();
 
 function authMiddleware(req: Request, res: Response, next: NextFunction) {
   if (!CLUSTER_TOKEN) {
@@ -131,14 +142,121 @@ function getNodeGpus(node: WorkerNode): Array<{ name?: string; memoryTotalMB?: n
   return Array.isArray(gpus) ? gpus : [];
 }
 
-function getWorkerNodes(excludeIds = new Set<string>(), requireGpu = false): WorkerNode[] {
+function getWorkerNodes(
+  excludeIds = new Set<string>(),
+  requireGpu = false,
+  includeDraining = false
+): WorkerNode[] {
   return Object.values(nodes).filter(
     (n) =>
       n.role === 'worker' &&
       n.ws.readyState === WebSocket.OPEN &&
       !excludeIds.has(n.nodeId) &&
+      (includeDraining || !drainingNodes.has(n.nodeId)) &&
       (!requireGpu || getNodeGpus(n).length > 0)
   );
+}
+
+function dispatchOpsToNode(
+  nodeId: string,
+  opType: 'patch_scan' | 'patch_apply' | 'ssm_run' | 'ssm_action',
+  payload: any = {},
+  timeoutMs = 120000
+): Promise<any> {
+  const node = nodes[nodeId];
+  if (!node || node.ws.readyState !== WebSocket.OPEN) {
+    return Promise.reject(new Error(`NODE_UNAVAILABLE:${nodeId}`));
+  }
+  const requestId = `ops-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingOps.delete(requestId);
+      reject(new Error(`OPS_TIMEOUT:${opType}:${nodeId}`));
+    }, timeoutMs);
+
+    pendingOps.set(requestId, { requestId, nodeId, resolve, reject, timer });
+    try {
+      node.ws.send(JSON.stringify({ type: opType, requestId, payload }));
+    } catch (err: any) {
+      clearTimeout(timer);
+      pendingOps.delete(requestId);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
+function rejectPendingOpsForNode(nodeId: string, errorCode: string) {
+  for (const [reqId, op] of pendingOps.entries()) {
+    if (op.nodeId === nodeId) {
+      clearTimeout(op.timer);
+      pendingOps.delete(reqId);
+      op.reject(new Error(`${errorCode}:${nodeId}`));
+    }
+  }
+}
+
+function resolveTargetWorkers(target?: string, explicitNodeIds?: string[]): WorkerNode[] {
+  const allWorkers = getWorkerNodes(new Set(), false, true);
+  if (Array.isArray(explicitNodeIds) && explicitNodeIds.length > 0) {
+    const idSet = new Set(explicitNodeIds.map((x) => String(x).trim()).filter(Boolean));
+    return allWorkers.filter((w) => idSet.has(w.nodeId) || idSet.has(w.nodeName));
+  }
+  const selector = String(target || '@all').trim();
+  if (!selector || selector === '@all' || selector === 'all') {
+    return allWorkers;
+  }
+  if (selector === '@origin:lan') {
+    return allWorkers.filter((w) => (w.origin || 'lan') === 'lan');
+  }
+  if (selector === '@origin:cloud') {
+    return allWorkers.filter((w) => w.origin === 'cloud');
+  }
+  if (selector === '@gpu') {
+    return allWorkers.filter((w) => getNodeGpus(w).length > 0);
+  }
+  if (selector.startsWith('@tag:')) {
+    const tag = selector.slice(5).trim().toLowerCase();
+    if (!tag) return [];
+    const allTags = store.getAllNodeTags();
+    return allWorkers.filter((w) =>
+      (allTags[w.nodeId] || []).some((t) => t.toLowerCase() === tag)
+    );
+  }
+  return allWorkers.filter((w) => w.nodeId === selector || w.nodeName === selector);
+}
+
+async function waitForNodeDrain(nodeId: string, maxWaitMs = 15000): Promise<boolean> {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    const node = nodes[nodeId];
+    if (!node || node.activeTasks.size === 0) return true;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  const node = nodes[nodeId];
+  return !node || node.activeTasks.size === 0;
+}
+
+async function waitForNodeReconnect(
+  nodeId: string,
+  nodeName: string,
+  prevWs: WebSocket,
+  maxWaitMs = 12000
+): Promise<boolean> {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    const byId = nodes[nodeId];
+    if (byId && byId.ws !== prevWs && byId.ws.readyState === WebSocket.OPEN) {
+      return true;
+    }
+    const byName = Object.values(nodes).find(
+      (n) => n.role === 'worker' && n.nodeName === nodeName && n.ws !== prevWs && n.ws.readyState === WebSocket.OPEN
+    );
+    if (byName) {
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  return false;
 }
 
 function scoreWorker(node: WorkerNode, requireGpu = false): number {
@@ -241,7 +359,9 @@ app.get('/', (_req, res) => {
 app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
-    workers: getWorkerNodes().length,
+    workers: getWorkerNodes(new Set(), false, true).length,
+    schedulableWorkers: getWorkerNodes().length,
+    drainingWorkers: drainingNodes.size,
     pendingTasks: pendingTasks.size,
   });
 });
@@ -249,7 +369,7 @@ app.get('/health', (_req, res) => {
 // ── Cluster Discovery & Specs ────────────────────────────────────────────────
 app.get('/available', authMiddleware, async (_req: Request, res: Response) => {
   try {
-    const workers = getWorkerNodes();
+    const workers = getWorkerNodes(new Set(), false, true);
     if (workers.length === 0) {
       res.json({ status: 'success', agents: [], disconnected: buildOfflineWorkersSnapshot() });
       return;
@@ -288,18 +408,26 @@ app.get('/available', authMiddleware, async (_req: Request, res: Response) => {
       }, interval);
     });
 
-    const availableNodes = workers.map((node) => ({
-      nodeId: node.nodeId,
-      nodeName: node.nodeName,
-      ip: node.ip,
-      origin: node.origin || 'lan',
-      cloudId: node.cloudId || null,
-      lastSeen: node.lastSeen,
-      activeTasks: node.activeTasks.size,
-      maxConcurrent: node.maxConcurrent,
-      status: node.activeTasks.size > 0 ? 'busy' : 'idle',
-      specs: node.liveSpecsResult || node.specs || null,
-    }));
+    const allTags = store.getAllNodeTags();
+    const availableNodes = workers.map((node) => {
+      const specs = node.liveSpecsResult || node.specs || null;
+      const draining = drainingNodes.has(node.nodeId);
+      return {
+        nodeId: node.nodeId,
+        nodeName: node.nodeName,
+        ip: node.ip,
+        origin: node.origin || 'lan',
+        cloudId: node.cloudId || null,
+        lastSeen: node.lastSeen,
+        activeTasks: node.activeTasks.size,
+        maxConcurrent: node.maxConcurrent,
+        draining,
+        tags: allTags[node.nodeId] || [],
+        runtime: specs?.Runtime || null,
+        status: draining ? 'draining' : node.activeTasks.size > 0 ? 'busy' : 'idle',
+        specs,
+      };
+    });
 
     res.json({
       status: 'success',
@@ -344,18 +472,26 @@ function buildOfflineWorkersSnapshot(): OfflineWorkerNode[] {
 }
 
 function buildAvailableWorkersSnapshot() {
-  return getWorkerNodes().map((node) => ({
-    nodeId: node.nodeId,
-    nodeName: node.nodeName,
-    ip: node.ip,
-    origin: node.origin || 'lan',
-    cloudId: node.cloudId || null,
-    lastSeen: node.lastSeen,
-    activeTasks: node.activeTasks.size,
-    maxConcurrent: node.maxConcurrent,
-    status: node.activeTasks.size > 0 ? 'busy' : 'idle',
-    specs: node.liveSpecsResult || node.specs || null,
-  }));
+  const allTags = store.getAllNodeTags();
+  return getWorkerNodes(new Set(), false, true).map((node) => {
+    const specs = node.liveSpecsResult || node.specs || null;
+    const draining = drainingNodes.has(node.nodeId);
+    return {
+      nodeId: node.nodeId,
+      nodeName: node.nodeName,
+      ip: node.ip,
+      origin: node.origin || 'lan',
+      cloudId: node.cloudId || null,
+      lastSeen: node.lastSeen,
+      activeTasks: node.activeTasks.size,
+      maxConcurrent: node.maxConcurrent,
+      draining,
+      tags: allTags[node.nodeId] || [],
+      runtime: specs?.Runtime || null,
+      status: draining ? 'draining' : node.activeTasks.size > 0 ? 'busy' : 'idle',
+      specs,
+    };
+  });
 }
 
 async function executeSingleRequest(params: {
@@ -846,6 +982,8 @@ function evictAndRemoveNode(
   if (node) {
     rejectActiveTasksForNode(nodeId, 'NODE_REMOVED');
   }
+  rejectPendingOpsForNode(nodeId, 'NODE_REMOVED');
+  drainingNodes.delete(nodeId);
 
   if (cloudId) {
     clearCloudReconnect(cloudId);
@@ -1466,6 +1604,15 @@ function attachSocketHandlers(
         broadcastToBrowsers(data);
       }
 
+      if (data.type === 'ops_result') {
+        const op = pendingOps.get(data.requestId);
+        if (op) {
+          clearTimeout(op.timer);
+          pendingOps.delete(data.requestId);
+          op.resolve(data.result ?? { ok: true });
+        }
+      }
+
       if (data.type === 'cf_rpc') {
         const requestId = data.requestId;
         const action = data.action;
@@ -1486,6 +1633,15 @@ function attachSocketHandlers(
             } else if (action === 'distribute_batch') {
               const out = await executeBatchRequest(rpcPayload);
               reply(out.body, out.statusCode);
+            } else if (action === 'get_param') {
+              const paramName = String(rpcPayload.name || '').trim();
+              const param = paramName ? store.getParameterValue(paramName) : null;
+              reply({
+                status: param ? 'found' : 'not_found',
+                found: Boolean(param),
+                name: paramName,
+                value: param ? param.value : null,
+              });
             } else {
               reply({ error: `Unknown cf_rpc action: ${action}` }, 400);
             }
@@ -1537,6 +1693,7 @@ function attachSocketHandlers(
         const dropped = nodes[id]!;
         const wasWorker = dropped.role === 'worker';
         rejectActiveTasksForNode(id, 'NODE_DISCONNECTED');
+        rejectPendingOpsForNode(id, 'NODE_DISCONNECTED');
         delete nodes[id];
         console.log('Node disconnected unexpectedly:', id);
         if (wasWorker) {
@@ -1597,6 +1754,587 @@ app.get('/_cf/discover', (req: Request, res: Response) => {
   res.json(buildDiscoveryPayload(nonce));
 });
 
+// ── Agent Bundle Distribution (Head -> Workers) ─────────────────────────────
+app.get('/_cf/agent-bundle/meta', authMiddleware, (_req: Request, res: Response) => {
+  const bundle = buildAgentBundleTarGz();
+  if (!bundle) {
+    res.status(404).json({ status: 'error', error: 'ComputeAgent source directory not found on Head' });
+    return;
+  }
+  res.json({
+    status: 'success',
+    buildHash: bundle.buildHash,
+    sha256: bundle.sha256,
+    sizeBytes: bundle.buffer.length,
+    files: bundle.files,
+  });
+});
+
+app.get('/_cf/agent-bundle.tar.gz', authMiddleware, (_req: Request, res: Response) => {
+  const bundle = buildAgentBundleTarGz();
+  if (!bundle) {
+    res.status(404).json({ status: 'error', error: 'ComputeAgent source directory not found on Head' });
+    return;
+  }
+  res.setHeader('Content-Type', 'application/gzip');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-CF-Build-Hash', bundle.buildHash);
+  res.setHeader('X-CF-Bundle-SHA256', bundle.sha256);
+  res.send(bundle.buffer);
+});
+
+// ── Patch Manager Control Plane ─────────────────────────────────────────────
+app.get('/patch/baselines', authMiddleware, (_req: Request, res: Response) => {
+  res.json({
+    status: 'success',
+    baselines: store.getPatchBaselines(),
+    active: store.getActivePatchBaseline(),
+  });
+});
+
+app.post('/patch/baselines', authMiddleware, (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const id = String(body.id || `baseline-${Date.now()}`).trim();
+    const name = String(body.name || id).trim();
+    const rawPackages = Array.isArray(body.packages)
+      ? body.packages
+      : typeof body.packages === 'string'
+        ? body.packages.split(/[\r\n,]+/)
+        : [];
+    const packages = rawPackages.map((p: any) => String(p || '').trim()).filter(Boolean);
+    const parsedDisk = body.minFreeDiskGB !== undefined ? Number(body.minFreeDiskGB) : 1.0;
+    store.upsertPatchBaseline({
+      id,
+      name,
+      packages,
+      minFreeDiskGB: Number.isFinite(parsedDisk) && parsedDisk >= 0 ? parsedDisk : 1.0,
+      enforcePythonMinor: body.enforcePythonMinor !== false,
+      isActive: body.isActive !== false,
+    });
+    res.json({
+      status: 'success',
+      baselines: store.getPatchBaselines(),
+      active: store.getActivePatchBaseline(),
+    });
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', error: String(err?.message || err) });
+  }
+});
+
+app.delete('/patch/baselines/:id', authMiddleware, (req: Request<{ id: string }>, res: Response) => {
+  const id = String(req.params.id || '').trim();
+  if (id === 'default') {
+    res.status(400).json({ status: 'error', error: 'Cannot delete the default baseline' });
+    return;
+  }
+  const deleted = store.deletePatchBaseline(id);
+  if (!deleted) {
+    res.status(404).json({ status: 'error', error: 'Baseline not found' });
+    return;
+  }
+  res.json({ status: 'success', id, baselines: store.getPatchBaselines() });
+});
+
+app.get('/patch/compliance', authMiddleware, async (req: Request, res: Response) => {
+  try {
+    const headPythonMinor =
+      typeof req.query.headPythonMinor === 'string' && req.query.headPythonMinor.trim()
+        ? req.query.headPythonMinor.trim()
+        : null;
+    const bundle = buildAgentBundleTarGz();
+    const headBuildHash = bundle?.buildHash || null;
+    const baseline = store.getActivePatchBaseline();
+    const workers = getWorkerNodes(new Set(), false, true);
+    const allTags = store.getAllNodeTags();
+
+    const scans = await Promise.all(
+      workers.map(async (w) => {
+        try {
+          const scan = await dispatchOpsToNode(w.nodeId, 'patch_scan', {}, 20000);
+          const evalRes = evaluateNodeCompliance(scan, baseline, {
+            agentBuildHash: headBuildHash,
+            pythonMinor: headPythonMinor,
+          });
+          return {
+            nodeId: w.nodeId,
+            nodeName: w.nodeName,
+            ip: w.ip,
+            origin: w.origin || 'lan',
+            draining: drainingNodes.has(w.nodeId),
+            tags: allTags[w.nodeId] || [],
+            scan,
+            compliance: evalRes,
+          };
+        } catch (err: any) {
+          return {
+            nodeId: w.nodeId,
+            nodeName: w.nodeName,
+            ip: w.ip,
+            origin: w.origin || 'lan',
+            draining: drainingNodes.has(w.nodeId),
+            tags: allTags[w.nodeId] || [],
+            scan: null,
+            compliance: {
+              status: 'SCAN_FAILED',
+              agentOutdated: false,
+              pythonSkew: false,
+              lowDisk: false,
+              missingPackages: [],
+              outdatedPackages: [],
+              issues: [String(err?.message || err)],
+            },
+          };
+        }
+      })
+    );
+
+    const summary = {
+      total: scans.length,
+      compliant: scans.filter((s) => s.compliance.status === 'COMPLIANT').length,
+      drifted: scans.filter((s) => s.compliance.status === 'DRIFTED').length,
+      outdatedAgent: scans.filter((s) => s.compliance.status === 'OUTDATED_AGENT').length,
+      lowDisk: scans.filter((s) => s.compliance.status === 'LOW_DISK').length,
+      failed: scans.filter((s) => s.compliance.status === 'SCAN_FAILED').length,
+    };
+
+    res.json({
+      status: 'success',
+      head: {
+        agentBuildHash: headBuildHash,
+        bundleSha256: bundle?.sha256 || null,
+        pythonMinor: headPythonMinor,
+      },
+      baseline,
+      summary,
+      nodes: scans,
+    });
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', error: String(err?.message || err) });
+  }
+});
+
+app.post('/patch/apply', authMiddleware, async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const mode = String(body.mode || 'pip_sync').trim();
+    const target = String(body.target || '@all').trim();
+    const nodeIds = Array.isArray(body.nodeIds) ? body.nodeIds : undefined;
+    const canary = body.canary !== false;
+    const dryRun = Boolean(body.dryRun);
+    const headBaseUrl = typeof body.headBaseUrl === 'string' ? body.headBaseUrl.trim().replace(/\/$/, '') : '';
+    const baseline = store.getActivePatchBaseline();
+    const packages = Array.isArray(body.packages) && body.packages.length > 0
+      ? body.packages
+      : baseline?.packages || [];
+
+    const targets = resolveTargetWorkers(target, nodeIds);
+    if (targets.length === 0) {
+      res.status(400).json({ status: 'error', error: 'No online workers match the selected target' });
+      return;
+    }
+
+    let bundle: ReturnType<typeof buildAgentBundleTarGz> = null;
+    if (mode === 'agent_update') {
+      bundle = buildAgentBundleTarGz();
+      if (!bundle) {
+        res.status(500).json({ status: 'error', error: 'ComputeAgent source bundle unavailable on Head' });
+        return;
+      }
+    }
+
+    const runId = `patch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const createdAt = Date.now();
+    const results: any[] = [];
+    const rollbackMap: Record<string, string[]> = {};
+    let haltedOnCanary = false;
+
+    store.savePatchRun({
+      id: runId,
+      mode,
+      target: nodeIds && nodeIds.length ? nodeIds.join(',') : target,
+      canary,
+      status: 'running',
+      results: [],
+      createdAt,
+    });
+
+    for (let idx = 0; idx < targets.length; idx++) {
+      const worker = targets[idx]!;
+      const wasDraining = drainingNodes.has(worker.nodeId);
+      if (!dryRun) {
+        drainingNodes.add(worker.nodeId);
+        broadcastToBrowsers({ type: 'cluster_updated', reason: 'node_draining', nodeId: worker.nodeId });
+        await waitForNodeDrain(worker.nodeId, 12000);
+      }
+
+      const opPayload: Record<string, any> = {
+        mode,
+        packages,
+        dryRun,
+        timeoutSec: Number(body.timeoutSec || 180),
+      };
+
+      if (mode === 'agent_update' && bundle) {
+        opPayload.expectedSha256 = bundle.sha256;
+        opPayload.bundlePath = '/_cf/agent-bundle.tar.gz';
+        if (worker.origin === 'cloud') {
+          opPayload.bundleBase64 = bundle.buffer.toString('base64');
+        } else if (headBaseUrl) {
+          opPayload.bundleUrl = `${headBaseUrl}/_cf/agent-bundle.tar.gz`;
+        }
+        if (CLUSTER_TOKEN) {
+          opPayload.token = CLUSTER_TOKEN;
+        }
+      }
+
+      const prevWs = worker.ws;
+      let outcome: any;
+      try {
+        outcome = await dispatchOpsToNode(worker.nodeId, 'patch_apply', opPayload, 210000);
+        if (mode === 'agent_update' && !dryRun && outcome?.ok && outcome?.restartScheduled) {
+          const reconnected = await waitForNodeReconnect(worker.nodeId, worker.nodeName, prevWs, 12000);
+          outcome.reconnected = reconnected;
+          if (!reconnected) {
+            outcome.ok = false;
+            outcome.error = 'Worker did not reconnect within 12s after hot-respawn';
+          }
+        }
+      } catch (err: any) {
+        outcome = { ok: false, mode, error: String(err?.message || err) };
+      } finally {
+        if (!wasDraining) {
+          drainingNodes.delete(worker.nodeId);
+          broadcastToBrowsers({ type: 'cluster_updated', reason: 'node_resumed', nodeId: worker.nodeId });
+        }
+      }
+
+      if (Array.isArray(outcome?.rollbackPackages) && outcome.rollbackPackages.length > 0) {
+        rollbackMap[worker.nodeId] = outcome.rollbackPackages;
+      }
+
+      results.push({
+        nodeId: worker.nodeId,
+        nodeName: worker.nodeName,
+        isCanary: canary && idx === 0,
+        ok: Boolean(outcome?.ok),
+        result: outcome,
+      });
+
+      if (canary && idx === 0 && !outcome?.ok && targets.length > 1) {
+        haltedOnCanary = true;
+        for (let rest = 1; rest < targets.length; rest++) {
+          const skipped = targets[rest]!;
+          results.push({
+            nodeId: skipped.nodeId,
+            nodeName: skipped.nodeName,
+            isCanary: false,
+            ok: false,
+            skipped: true,
+            result: { ok: false, skipped: true, error: 'Rollout halted because canary node failed' },
+          });
+        }
+        break;
+      }
+    }
+
+    const okCount = results.filter((r) => r.ok).length;
+    const status = haltedOnCanary
+      ? 'halted_canary'
+      : okCount === results.length
+        ? 'succeeded'
+        : okCount > 0
+          ? 'partial'
+          : 'failed';
+
+    const finishedAt = Date.now();
+    store.savePatchRun({
+      id: runId,
+      mode,
+      target: nodeIds && nodeIds.length ? nodeIds.join(',') : target,
+      canary,
+      status,
+      results,
+      rollback: Object.keys(rollbackMap).length > 0 ? rollbackMap : null,
+      createdAt,
+      finishedAt,
+    });
+
+    broadcastToBrowsers({ type: 'cluster_updated', reason: 'patch_completed', runId, status });
+    res.json({
+      status: 'success',
+      run: {
+        id: runId,
+        mode,
+        target: nodeIds && nodeIds.length ? nodeIds.join(',') : target,
+        canary,
+        status,
+        haltedOnCanary,
+        results,
+        rollback: Object.keys(rollbackMap).length > 0 ? rollbackMap : null,
+        createdAt,
+        finishedAt,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', error: String(err?.message || err) });
+  }
+});
+
+app.get('/patch/runs', authMiddleware, (req: Request, res: Response) => {
+  const limit = Math.min(Math.max(Number(req.query.limit || 25), 1), 100);
+  res.json({ status: 'success', runs: store.getPatchRuns(limit) });
+});
+
+app.post('/patch/rollback/:runId', authMiddleware, async (req: Request<{ runId: string }>, res: Response) => {
+  try {
+    const run = store.getPatchRun(req.params.runId);
+    if (!run) {
+      res.status(404).json({ status: 'error', error: 'Patch run not found' });
+      return;
+    }
+    if (!run.rollback || Object.keys(run.rollback).length === 0) {
+      res.status(400).json({ status: 'error', error: 'No rollback package snapshot recorded for this run' });
+      return;
+    }
+
+    const rollbackId = `rollback-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const results: any[] = [];
+
+    for (const [nodeId, pkgSpecs] of Object.entries(run.rollback as Record<string, string[]>)) {
+      const worker = nodes[nodeId];
+      if (!worker || worker.ws.readyState !== WebSocket.OPEN) {
+        results.push({ nodeId, nodeName: nodeId, ok: false, result: { ok: false, error: 'Worker offline' } });
+        continue;
+      }
+      const wasDraining = drainingNodes.has(nodeId);
+      drainingNodes.add(nodeId);
+      broadcastToBrowsers({ type: 'cluster_updated', reason: 'node_draining', nodeId });
+      await waitForNodeDrain(nodeId, 12000);
+
+      let outcome: any;
+      try {
+        outcome = await dispatchOpsToNode(
+          nodeId,
+          'patch_apply',
+          { mode: 'rollback', packages: pkgSpecs, timeoutSec: 180 },
+          210000
+        );
+      } catch (err: any) {
+        outcome = { ok: false, mode: 'rollback', error: String(err?.message || err) };
+      } finally {
+        if (!wasDraining) {
+          drainingNodes.delete(nodeId);
+          broadcastToBrowsers({ type: 'cluster_updated', reason: 'node_resumed', nodeId });
+        }
+      }
+      results.push({ nodeId, nodeName: worker.nodeName, ok: Boolean(outcome?.ok), result: outcome });
+    }
+
+    const okCount = results.filter((r) => r.ok).length;
+    const status = okCount === results.length ? 'succeeded' : okCount > 0 ? 'partial' : 'failed';
+    store.savePatchRun({
+      id: rollbackId,
+      mode: 'rollback',
+      target: `rollback:${run.id}`,
+      canary: false,
+      status,
+      results,
+      createdAt: Date.now(),
+      finishedAt: Date.now(),
+    });
+    broadcastToBrowsers({ type: 'cluster_updated', reason: 'patch_rollback_completed', runId: rollbackId, status });
+
+    res.json({ status: 'success', rollbackId, runStatus: status, results });
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', error: String(err?.message || err) });
+  }
+});
+
+// ── Systems Manager Control Plane ───────────────────────────────────────────
+app.get('/ssm/inventory', authMiddleware, (_req: Request, res: Response) => {
+  const allTags = store.getAllNodeTags();
+  const online = buildAvailableWorkersSnapshot();
+  const offline = buildOfflineWorkersSnapshot().map((o) => ({
+    ...o,
+    tags: allTags[o.nodeId] || [],
+    draining: drainingNodes.has(o.nodeId),
+    runtime: o.specs?.Runtime || null,
+  }));
+  const tagSet = new Set<string>();
+  online.forEach((n) => (n.tags || []).forEach((t) => tagSet.add(t)));
+  offline.forEach((o) => (o.tags || []).forEach((t) => tagSet.add(t)));
+  res.json({
+    status: 'success',
+    online,
+    offline,
+    allTags: Array.from(tagSet).sort(),
+    drainingNodeIds: Array.from(drainingNodes),
+  });
+});
+
+app.post('/ssm/nodes/:nodeId/tags', authMiddleware, (req: Request<{ nodeId: string }>, res: Response) => {
+  const nodeId = String(req.params.nodeId || '').trim();
+  const rawTags = Array.isArray(req.body?.tags)
+    ? req.body.tags
+    : typeof req.body?.tags === 'string'
+      ? req.body.tags.split(',')
+      : [];
+  const saved = store.setNodeTags(nodeId, rawTags);
+  broadcastToBrowsers({ type: 'cluster_updated', reason: 'tags_updated', nodeId, tags: saved });
+  res.json({ status: 'success', nodeId, tags: saved });
+});
+
+app.post('/ssm/nodes/:nodeId/drain', authMiddleware, (req: Request<{ nodeId: string }>, res: Response) => {
+  const nodeId = String(req.params.nodeId || '').trim();
+  const drain = req.body?.draining !== undefined ? Boolean(req.body.draining) : !drainingNodes.has(nodeId);
+  if (drain) {
+    drainingNodes.add(nodeId);
+  } else {
+    drainingNodes.delete(nodeId);
+  }
+  broadcastToBrowsers({ type: 'cluster_updated', reason: drain ? 'node_draining' : 'node_resumed', nodeId, draining: drain });
+  res.json({ status: 'success', nodeId, draining: drain });
+});
+
+app.post('/ssm/nodes/:nodeId/action', authMiddleware, async (req: Request<{ nodeId: string }>, res: Response) => {
+  try {
+    const nodeId = String(req.params.nodeId || '').trim();
+    const action = String(req.body?.action || '').trim();
+    if (!['prune_storage', 'restart', 'doctor'].includes(action)) {
+      res.status(400).json({ status: 'error', error: 'action must be prune_storage, restart, or doctor' });
+      return;
+    }
+    if (!nodes[nodeId] || nodes[nodeId]!.ws.readyState !== WebSocket.OPEN) {
+      res.status(404).json({ status: 'error', error: 'Worker node not online' });
+      return;
+    }
+    const result = await dispatchOpsToNode(nodeId, 'ssm_action', { action }, 30000);
+    res.json({ status: 'success', nodeId, action, result });
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', error: String(err?.message || err) });
+  }
+});
+
+app.post('/ssm/command', authMiddleware, async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const target = String(body.target || '@all').trim();
+    const nodeIds = Array.isArray(body.nodeIds) ? body.nodeIds : undefined;
+    const mode = String(body.mode || 'shell').trim().toLowerCase() === 'python' ? 'python' : 'shell';
+    const command = String(body.command || '').trim();
+    const timeoutSec = Math.min(Math.max(Number(body.timeoutSec || 30), 2), 120);
+
+    if (!command) {
+      res.status(400).json({ status: 'error', error: 'command is required' });
+      return;
+    }
+    const targets = resolveTargetWorkers(target, nodeIds);
+    if (targets.length === 0) {
+      res.status(400).json({ status: 'error', error: 'No online workers match the selected target' });
+      return;
+    }
+
+    const cmdId = `ssm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const createdAt = Date.now();
+    const results = await Promise.all(
+      targets.map(async (w) => {
+        try {
+          const out = await dispatchOpsToNode(
+            w.nodeId,
+            'ssm_run',
+            { mode, command, timeoutSec },
+            (timeoutSec + 10) * 1000
+          );
+          return {
+            nodeId: w.nodeId,
+            nodeName: w.nodeName,
+            ok: Boolean(out?.ok),
+            exitCode: out?.exitCode ?? (out?.ok ? 0 : 1),
+            stdout: out?.stdout || '',
+            stderr: out?.stderr || out?.error || '',
+            durationMs: out?.durationMs ?? 0,
+          };
+        } catch (err: any) {
+          return {
+            nodeId: w.nodeId,
+            nodeName: w.nodeName,
+            ok: false,
+            exitCode: 1,
+            stdout: '',
+            stderr: String(err?.message || err),
+            durationMs: 0,
+          };
+        }
+      })
+    );
+
+    const okCount = results.filter((r) => r.ok).length;
+    const status = okCount === results.length ? 'succeeded' : okCount > 0 ? 'partial' : 'failed';
+    const finishedAt = Date.now();
+    const record = {
+      id: cmdId,
+      target: nodeIds && nodeIds.length ? nodeIds.join(',') : target,
+      mode,
+      command,
+      status,
+      results,
+      createdAt,
+      finishedAt,
+    };
+    store.saveSsmCommand(record);
+    res.json({ status: 'success', command: record });
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', error: String(err?.message || err) });
+  }
+});
+
+app.get('/ssm/commands', authMiddleware, (req: Request, res: Response) => {
+  const limit = Math.min(Math.max(Number(req.query.limit || 25), 1), 100);
+  res.json({ status: 'success', commands: store.getSsmCommands(limit) });
+});
+
+app.get('/ssm/params', authMiddleware, (_req: Request, res: Response) => {
+  res.json({ status: 'success', params: store.listParameters(false) });
+});
+
+app.post('/ssm/params', authMiddleware, (req: Request, res: Response) => {
+  const name = String(req.body?.name || '').trim();
+  const value = req.body?.value !== undefined && req.body?.value !== null ? String(req.body.value) : '';
+  if (!name) {
+    res.status(400).json({ status: 'error', error: 'name is required' });
+    return;
+  }
+  store.upsertParameter({
+    name,
+    value,
+    isSecret: Boolean(req.body?.isSecret),
+    scope: String(req.body?.scope || 'global'),
+    description: String(req.body?.description || ''),
+  });
+  res.json({ status: 'success', params: store.listParameters(false) });
+});
+
+app.delete('/ssm/params/:name', authMiddleware, (req: Request<{ name: string }>, res: Response) => {
+  const name = String(req.params.name || '').trim();
+  const deleted = store.deleteParameter(name);
+  if (!deleted) {
+    res.status(404).json({ status: 'error', error: 'Parameter not found' });
+    return;
+  }
+  res.json({ status: 'success', name, params: store.listParameters(false) });
+});
+
+app.get('/ssm/params/:name/value', authMiddleware, (req: Request<{ name: string }>, res: Response) => {
+  const name = String(req.params.name || '').trim();
+  const found = store.getParameterValue(name);
+  if (!found) {
+    res.status(404).json({ status: 'not_found', found: false, name });
+    return;
+  }
+  res.json({ status: 'found', found: true, ...found });
+});
+
 function startLanDiscoveryBeacon() {
   if (process.env.ENABLE_LAN_DISCOVERY === 'false') return;
   try {
@@ -1631,6 +2369,46 @@ function startSinglePortGateway() {
       const nonce = parsed.searchParams.get('nonce') || '';
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(buildDiscoveryPayload(nonce)));
+      return;
+    }
+
+    if (req.method === 'GET' && (reqUrl === '/_cf/agent-bundle.tar.gz' || reqUrl === '/_cf/agent-bundle/meta')) {
+      if (CLUSTER_TOKEN) {
+        const headerToken = req.headers['x-cf-token'] as string | undefined;
+        const authHeader = req.headers.authorization;
+        const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
+        if (headerToken !== CLUSTER_TOKEN && bearerToken !== CLUSTER_TOKEN) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'error', error: 'Unauthorized: invalid cluster token' }));
+          return;
+        }
+      }
+      const bundle = buildAgentBundleTarGz();
+      if (!bundle) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'error', error: 'ComputeAgent source bundle unavailable' }));
+        return;
+      }
+      if (reqUrl === '/_cf/agent-bundle/meta') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(
+          JSON.stringify({
+            status: 'success',
+            buildHash: bundle.buildHash,
+            sha256: bundle.sha256,
+            sizeBytes: bundle.buffer.length,
+            files: bundle.files,
+          })
+        );
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/gzip',
+        'Cache-Control': 'no-store',
+        'X-CF-Build-Hash': bundle.buildHash,
+        'X-CF-Bundle-SHA256': bundle.sha256,
+      });
+      res.end(bundle.buffer);
       return;
     }
 

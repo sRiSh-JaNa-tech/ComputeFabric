@@ -1,6 +1,41 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
+
+function deriveSecretKey(): Buffer {
+  const seed = process.env.CF_PARAM_KEY || process.env.CF_CLUSTER_TOKEN || 'computefabric-default-param-key';
+  return crypto.createHash('sha256').update(`cf-param-aes:${seed}`).digest();
+}
+
+function encryptSecret(plain: string): string {
+  const key = deriveSecretKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('base64')}:${tag.toString('base64')}:${enc.toString('base64')}`;
+}
+
+function decryptSecret(stored: string): string {
+  if (!stored.startsWith('enc:v1:')) return stored;
+  try {
+    const parts = stored.split(':');
+    const ivB64 = parts[2] || '';
+    const tagB64 = parts[3] || '';
+    const dataB64 = parts[4] || '';
+    if (!ivB64 || !tagB64) return '';
+    const iv = Buffer.from(ivB64, 'base64');
+    const tag = Buffer.from(tagB64, 'base64');
+    const data = Buffer.from(dataB64, 'base64');
+    const key = deriveSecretKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  } catch {
+    return '';
+  }
+}
 
 export class SqliteStateStore {
   private db: DatabaseSync;
@@ -50,7 +85,62 @@ export class SqliteStateStore {
         reason TEXT,
         blocked_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS node_tags (
+        node_id TEXT PRIMARY KEY,
+        tags_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS parameters (
+        name TEXT PRIMARY KEY,
+        value_stored TEXT NOT NULL,
+        is_secret INTEGER NOT NULL DEFAULT 0,
+        scope TEXT NOT NULL DEFAULT 'global',
+        description TEXT DEFAULT '',
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS ssm_commands (
+        id TEXT PRIMARY KEY,
+        target TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        command TEXT NOT NULL,
+        status TEXT NOT NULL,
+        results_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        finished_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS patch_baselines (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        packages_json TEXT NOT NULL,
+        min_free_disk_gb REAL NOT NULL DEFAULT 1.0,
+        enforce_python_minor INTEGER NOT NULL DEFAULT 1,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS patch_runs (
+        id TEXT PRIMARY KEY,
+        mode TEXT NOT NULL,
+        target TEXT NOT NULL,
+        canary INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        results_json TEXT NOT NULL,
+        rollback_json TEXT,
+        created_at INTEGER NOT NULL,
+        finished_at INTEGER
+      );
     `);
+
+    // Seed default patch baseline if none exists
+    const existingBaseline = this.db.prepare('SELECT id FROM patch_baselines LIMIT 1').get();
+    if (!existingBaseline) {
+      const defaultPkgs = ['numpy', 'pandas', 'scikit-learn', 'cloudpickle', 'psutil', 'requests', 'ipython'];
+      this.db
+        .prepare(
+          `INSERT INTO patch_baselines (id, name, packages_json, min_free_disk_gb, enforce_python_minor, is_active, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run('default', 'ComputeFabric Core Baseline', JSON.stringify(defaultPkgs), 1.0, 1, 1, Date.now());
+    }
   }
 
   setVar(key: string, serializedValue: string): void {
@@ -273,6 +363,356 @@ export class SqliteStateStore {
       reason: r.reason || '',
       blockedAt: r.blocked_at,
     }));
+  }
+
+  // ── Systems Manager: Node Tags, Parameters, Run Command Audit ────────────
+
+  setNodeTags(nodeId: string, tags: string[]): string[] {
+    const clean = Array.from(
+      new Set(
+        (tags || [])
+          .map((t) => String(t || '').trim())
+          .filter(Boolean)
+          .slice(0, 32)
+      )
+    );
+    if (clean.length === 0) {
+      this.db.prepare('DELETE FROM node_tags WHERE node_id = ?').run(nodeId);
+      return [];
+    }
+    this.db
+      .prepare(
+        `INSERT INTO node_tags (node_id, tags_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(node_id) DO UPDATE SET tags_json = excluded.tags_json, updated_at = excluded.updated_at`
+      )
+      .run(nodeId, JSON.stringify(clean), Date.now());
+    return clean;
+  }
+
+  getNodeTags(nodeId: string): string[] {
+    const row = this.db.prepare('SELECT tags_json FROM node_tags WHERE node_id = ?').get(nodeId) as
+      | { tags_json: string }
+      | undefined;
+    if (!row) return [];
+    try {
+      const parsed = JSON.parse(row.tags_json);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  getAllNodeTags(): Record<string, string[]> {
+    const rows = this.db.prepare('SELECT node_id, tags_json FROM node_tags').all() as Array<any>;
+    const out: Record<string, string[]> = {};
+    for (const r of rows) {
+      try {
+        out[r.node_id] = JSON.parse(r.tags_json);
+      } catch {
+        out[r.node_id] = [];
+      }
+    }
+    return out;
+  }
+
+  upsertParameter(param: {
+    name: string;
+    value: string;
+    isSecret?: boolean;
+    scope?: string;
+    description?: string;
+  }): void {
+    const isSecret = param.isSecret ? 1 : 0;
+    const stored = isSecret ? encryptSecret(param.value) : param.value;
+    this.db
+      .prepare(
+        `INSERT INTO parameters (name, value_stored, is_secret, scope, description, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           value_stored = excluded.value_stored,
+           is_secret = excluded.is_secret,
+           scope = excluded.scope,
+           description = excluded.description,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        param.name.trim(),
+        stored,
+        isSecret,
+        (param.scope || 'global').trim() || 'global',
+        (param.description || '').trim(),
+        Date.now()
+      );
+  }
+
+  listParameters(includeSecretValues = false): Array<{
+    name: string;
+    value: string;
+    isSecret: boolean;
+    scope: string;
+    description: string;
+    updatedAt: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        'SELECT name, value_stored, is_secret, scope, description, updated_at FROM parameters ORDER BY name ASC'
+      )
+      .all() as Array<any>;
+    return rows.map((r) => {
+      const isSecret = Boolean(r.is_secret);
+      let val = r.value_stored;
+      if (isSecret) {
+        val = includeSecretValues ? decryptSecret(r.value_stored) : '••••••••';
+      }
+      return {
+        name: r.name,
+        value: val,
+        isSecret,
+        scope: r.scope || 'global',
+        description: r.description || '',
+        updatedAt: r.updated_at,
+      };
+    });
+  }
+
+  getParameterValue(name: string): { name: string; value: string; isSecret: boolean; scope: string } | null {
+    const row = this.db
+      .prepare('SELECT name, value_stored, is_secret, scope FROM parameters WHERE name = ?')
+      .get(name) as any;
+    if (!row) return null;
+    const isSecret = Boolean(row.is_secret);
+    return {
+      name: row.name,
+      value: isSecret ? decryptSecret(row.value_stored) : row.value_stored,
+      isSecret,
+      scope: row.scope || 'global',
+    };
+  }
+
+  deleteParameter(name: string): boolean {
+    const res = this.db.prepare('DELETE FROM parameters WHERE name = ?').run(name);
+    return Number(res.changes) > 0;
+  }
+
+  saveSsmCommand(record: {
+    id: string;
+    target: string;
+    mode: string;
+    command: string;
+    status: string;
+    results: any[];
+    createdAt?: number;
+    finishedAt?: number | null;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO ssm_commands (id, target, mode, command, status, results_json, created_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           results_json = excluded.results_json,
+           finished_at = excluded.finished_at`
+      )
+      .run(
+        record.id,
+        record.target,
+        record.mode,
+        record.command,
+        record.status,
+        JSON.stringify(record.results || []),
+        record.createdAt || Date.now(),
+        record.finishedAt ?? null
+      );
+  }
+
+  getSsmCommands(limit = 25): Array<any> {
+    const rows = this.db
+      .prepare('SELECT * FROM ssm_commands ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as Array<any>;
+    return rows.map((r) => ({
+      id: r.id,
+      target: r.target,
+      mode: r.mode,
+      command: r.command,
+      status: r.status,
+      results: (() => {
+        try {
+          return JSON.parse(r.results_json);
+        } catch {
+          return [];
+        }
+      })(),
+      createdAt: r.created_at,
+      finishedAt: r.finished_at,
+    }));
+  }
+
+  // ── Patch Manager: Baselines & Rollout Runs ──────────────────────────────
+
+  upsertPatchBaseline(b: {
+    id: string;
+    name: string;
+    packages: string[];
+    minFreeDiskGB?: number;
+    enforcePythonMinor?: boolean;
+    isActive?: boolean;
+  }): void {
+    if (b.isActive) {
+      this.db.exec('UPDATE patch_baselines SET is_active = 0;');
+    }
+    this.db
+      .prepare(
+        `INSERT INTO patch_baselines (id, name, packages_json, min_free_disk_gb, enforce_python_minor, is_active, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           packages_json = excluded.packages_json,
+           min_free_disk_gb = excluded.min_free_disk_gb,
+           enforce_python_minor = excluded.enforce_python_minor,
+           is_active = excluded.is_active,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        b.id,
+        b.name,
+        JSON.stringify(b.packages || []),
+        b.minFreeDiskGB ?? 1.0,
+        b.enforcePythonMinor === false ? 0 : 1,
+        b.isActive === false ? 0 : 1,
+        Date.now()
+      );
+  }
+
+  getPatchBaselines(): Array<{
+    id: string;
+    name: string;
+    packages: string[];
+    minFreeDiskGB: number;
+    enforcePythonMinor: boolean;
+    isActive: boolean;
+    updatedAt: number;
+  }> {
+    const rows = this.db
+      .prepare('SELECT * FROM patch_baselines ORDER BY is_active DESC, updated_at DESC')
+      .all() as Array<any>;
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      packages: (() => {
+        try {
+          return JSON.parse(r.packages_json);
+        } catch {
+          return [];
+        }
+      })(),
+      minFreeDiskGB: Number(r.min_free_disk_gb ?? 1.0),
+      enforcePythonMinor: Boolean(r.enforce_python_minor),
+      isActive: Boolean(r.is_active),
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  getActivePatchBaseline() {
+    const list = this.getPatchBaselines();
+    return list.find((b) => b.isActive) || list[0] || null;
+  }
+
+  deletePatchBaseline(id: string): boolean {
+    if (id === 'default') return false;
+    const res = this.db.prepare('DELETE FROM patch_baselines WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  savePatchRun(run: {
+    id: string;
+    mode: string;
+    target: string;
+    canary: boolean;
+    status: string;
+    results: any[];
+    rollback?: Record<string, any> | null;
+    createdAt?: number;
+    finishedAt?: number | null;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO patch_runs (id, mode, target, canary, status, results_json, rollback_json, created_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           results_json = excluded.results_json,
+           rollback_json = COALESCE(excluded.rollback_json, patch_runs.rollback_json),
+           finished_at = excluded.finished_at`
+      )
+      .run(
+        run.id,
+        run.mode,
+        run.target,
+        run.canary ? 1 : 0,
+        run.status,
+        JSON.stringify(run.results || []),
+        run.rollback ? JSON.stringify(run.rollback) : null,
+        run.createdAt || Date.now(),
+        run.finishedAt ?? null
+      );
+  }
+
+  getPatchRuns(limit = 25): Array<any> {
+    const rows = this.db
+      .prepare('SELECT * FROM patch_runs ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as Array<any>;
+    return rows.map((r) => ({
+      id: r.id,
+      mode: r.mode,
+      target: r.target,
+      canary: Boolean(r.canary),
+      status: r.status,
+      results: (() => {
+        try {
+          return JSON.parse(r.results_json);
+        } catch {
+          return [];
+        }
+      })(),
+      rollback: (() => {
+        try {
+          return r.rollback_json ? JSON.parse(r.rollback_json) : null;
+        } catch {
+          return null;
+        }
+      })(),
+      createdAt: r.created_at,
+      finishedAt: r.finished_at,
+    }));
+  }
+
+  getPatchRun(id: string) {
+    const r = this.db.prepare('SELECT * FROM patch_runs WHERE id = ?').get(id) as any;
+    if (!r) return null;
+    return {
+      id: r.id,
+      mode: r.mode,
+      target: r.target,
+      canary: Boolean(r.canary),
+      status: r.status,
+      results: (() => {
+        try {
+          return JSON.parse(r.results_json);
+        } catch {
+          return [];
+        }
+      })(),
+      rollback: (() => {
+        try {
+          return r.rollback_json ? JSON.parse(r.rollback_json) : null;
+        } catch {
+          return null;
+        }
+      })(),
+      createdAt: r.created_at,
+      finishedAt: r.finished_at,
+    };
   }
 
   close(): void {
