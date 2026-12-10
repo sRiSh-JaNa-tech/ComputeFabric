@@ -37,6 +37,30 @@ function decryptSecret(stored: string): string {
   }
 }
 
+export interface CloudNodeHooks {
+  provider?: 'none' | 'aws-ec2' | 'custom';
+  instanceId?: string;
+  region?: string;
+  securityGroupId?: string;
+  wsPort?: number;
+  resolveCmd?: string;
+  preConnectCmd?: string;
+  lastHookRunAt?: number | null;
+  lastHookResult?: string | null;
+}
+
+export interface CloudNodeRecord {
+  id: string;
+  label: string;
+  wsUrl: string;
+  token: string;
+  nodeId: string | null;
+  status: string;
+  lastError: string | null;
+  hooks: CloudNodeHooks;
+  createdAt: number;
+}
+
 export class SqliteStateStore {
   private db: DatabaseSync;
 
@@ -77,6 +101,7 @@ export class SqliteStateStore {
         node_id TEXT,
         status TEXT NOT NULL,
         last_error TEXT,
+        hooks_json TEXT DEFAULT '{}',
         created_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS blocked_nodes (
@@ -129,6 +154,12 @@ export class SqliteStateStore {
         finished_at INTEGER
       );
     `);
+
+    // Safe schema migration for existing databases missing cloud_nodes.hooks_json
+    const cloudCols = this.db.prepare('PRAGMA table_info(cloud_nodes)').all() as Array<{ name: string }>;
+    if (!cloudCols.some((c) => c.name === 'hooks_json')) {
+      this.db.exec("ALTER TABLE cloud_nodes ADD COLUMN hooks_json TEXT DEFAULT '{}';");
+    }
 
     // Seed default patch baseline if none exists
     const existingBaseline = this.db.prepare('SELECT id FROM patch_baselines LIMIT 1').get();
@@ -249,6 +280,16 @@ export class SqliteStateStore {
     stmt.run(taskId, nodeId, nodeName, status, durationMs ?? null, Date.now());
   }
 
+  private parseHooks(raw: unknown): CloudNodeHooks {
+    if (!raw || typeof raw !== 'string') return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as CloudNodeHooks) : {};
+    } catch {
+      return {};
+    }
+  }
+
   upsertCloudNode(record: {
     id: string;
     label: string;
@@ -257,17 +298,20 @@ export class SqliteStateStore {
     nodeId?: string | null;
     status?: string;
     lastError?: string | null;
+    hooks?: CloudNodeHooks;
   }): void {
+    const hooksJson = JSON.stringify(record.hooks || {});
     const stmt = this.db.prepare(`
-      INSERT INTO cloud_nodes (id, label, ws_url, token, node_id, status, last_error, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO cloud_nodes (id, label, ws_url, token, node_id, status, last_error, hooks_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         label = excluded.label,
         ws_url = excluded.ws_url,
         token = excluded.token,
         node_id = COALESCE(excluded.node_id, cloud_nodes.node_id),
         status = excluded.status,
-        last_error = excluded.last_error
+        last_error = excluded.last_error,
+        hooks_json = excluded.hooks_json
     `);
     stmt.run(
       record.id,
@@ -277,6 +321,7 @@ export class SqliteStateStore {
       record.nodeId ?? null,
       record.status || 'connecting',
       record.lastError ?? null,
+      hooksJson,
       Date.now()
     );
   }
@@ -285,29 +330,55 @@ export class SqliteStateStore {
     id: string,
     state: { nodeId?: string | null; status: string; lastError?: string | null }
   ): void {
-    const stmt = this.db.prepare(`
-      UPDATE cloud_nodes
-      SET node_id = COALESCE(?, node_id),
-          status = ?,
-          last_error = ?
-      WHERE id = ?
-    `);
-    stmt.run(state.nodeId ?? null, state.status, state.lastError ?? null, id);
+    if (state.lastError !== undefined) {
+      const stmt = this.db.prepare(`
+        UPDATE cloud_nodes
+        SET node_id = COALESCE(?, node_id),
+            status = ?,
+            last_error = ?
+        WHERE id = ?
+      `);
+      stmt.run(state.nodeId ?? null, state.status, state.lastError, id);
+    } else {
+      const stmt = this.db.prepare(`
+        UPDATE cloud_nodes
+        SET node_id = COALESCE(?, node_id),
+            status = ?
+        WHERE id = ?
+      `);
+      stmt.run(state.nodeId ?? null, state.status, id);
+    }
   }
 
-  getCloudNodes(): Array<{
-    id: string;
-    label: string;
-    wsUrl: string;
-    token: string;
-    nodeId: string | null;
-    status: string;
-    lastError: string | null;
-    createdAt: number;
-  }> {
+  updateCloudNodeConfig(
+    id: string,
+    patch: {
+      label?: string;
+      wsUrl?: string;
+      token?: string;
+      hooks?: CloudNodeHooks;
+    }
+  ): CloudNodeRecord | null {
+    const existing = this.getCloudNode(id);
+    if (!existing) return null;
+    const nextLabel = patch.label !== undefined ? patch.label : existing.label;
+    const nextWsUrl = patch.wsUrl !== undefined ? patch.wsUrl : existing.wsUrl;
+    const nextToken = patch.token !== undefined ? patch.token : existing.token;
+    const nextHooks = patch.hooks !== undefined ? { ...existing.hooks, ...patch.hooks } : existing.hooks;
+    this.db
+      .prepare(
+        `UPDATE cloud_nodes
+         SET label = ?, ws_url = ?, token = ?, hooks_json = ?
+         WHERE id = ?`
+      )
+      .run(nextLabel, nextWsUrl, nextToken, JSON.stringify(nextHooks), id);
+    return this.getCloudNode(id);
+  }
+
+  getCloudNodes(): CloudNodeRecord[] {
     const rows = this.db
       .prepare(
-        'SELECT id, label, ws_url, token, node_id, status, last_error, created_at FROM cloud_nodes ORDER BY created_at ASC'
+        'SELECT id, label, ws_url, token, node_id, status, last_error, hooks_json, created_at FROM cloud_nodes ORDER BY created_at ASC'
       )
       .all() as Array<any>;
     return rows.map((r) => ({
@@ -318,11 +389,12 @@ export class SqliteStateStore {
       nodeId: r.node_id || null,
       status: r.status,
       lastError: r.last_error || null,
+      hooks: this.parseHooks(r.hooks_json),
       createdAt: r.created_at,
     }));
   }
 
-  getCloudNode(id: string) {
+  getCloudNode(id: string): CloudNodeRecord | null {
     return this.getCloudNodes().find((n) => n.id === id) || null;
   }
 

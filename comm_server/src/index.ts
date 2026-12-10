@@ -8,8 +8,17 @@ import dotenv from 'dotenv';
 import cors from 'cors';
 
 import ITask from './schema/Task';
-import { SqliteStateStore } from './store/sqliteStore';
+import { CloudNodeHooks, CloudNodeRecord, SqliteStateStore } from './store/sqliteStore';
 import { buildAgentBundleTarGz, evaluateNodeCompliance } from './opsUtils';
+import {
+  hasActiveHooks,
+  HookEvent,
+  HookRunResult,
+  resetHookCooldown,
+  runCloudNodeHooks,
+  sanitizeHooksInput,
+  summarizeHooksForUi,
+} from './hooks/cloudHooks';
 
 dotenv.config();
 
@@ -78,6 +87,8 @@ interface OfflineWorkerNode {
   status: 'reconnecting' | 'offline';
   retryAttempt: number;
   lastError?: string | null;
+  wsUrl?: string | null;
+  hooks?: ReturnType<typeof summarizeHooksForUi> | null;
 }
 
 const nodes: Record<string, WorkerNode> = {};
@@ -409,15 +420,19 @@ app.get('/available', authMiddleware, async (_req: Request, res: Response) => {
     });
 
     const allTags = store.getAllNodeTags();
+    const cloudMap = new Map(store.getCloudNodes().map((c) => [c.id, c]));
     const availableNodes = workers.map((node) => {
       const specs = node.liveSpecsResult || node.specs || null;
       const draining = drainingNodes.has(node.nodeId);
+      const cloudCfg = node.cloudId ? cloudMap.get(node.cloudId) : undefined;
       return {
         nodeId: node.nodeId,
         nodeName: node.nodeName,
         ip: node.ip,
         origin: node.origin || 'lan',
         cloudId: node.cloudId || null,
+        wsUrl: cloudCfg?.wsUrl || null,
+        hooks: cloudCfg ? summarizeHooksForUi(cloudCfg.hooks) : null,
         lastSeen: node.lastSeen,
         activeTasks: node.activeTasks.size,
         maxConcurrent: node.maxConcurrent,
@@ -441,11 +456,21 @@ app.get('/available', authMiddleware, async (_req: Request, res: Response) => {
 });
 
 function buildOfflineWorkersSnapshot(): OfflineWorkerNode[] {
-  const list = Object.values(offlineNodes).map((o) => ({ ...o }));
+  const cloudNodesAll = store.getCloudNodes();
+  const cloudById = new Map(cloudNodesAll.map((c) => [c.id, c]));
+  const list = Object.values(offlineNodes).map((o) => {
+    const cloudCfg = o.cloudId ? cloudById.get(o.cloudId) : undefined;
+    return {
+      ...o,
+      wsUrl: cloudCfg?.wsUrl || o.wsUrl || null,
+      hooks: cloudCfg ? summarizeHooksForUi(cloudCfg.hooks) : o.hooks || null,
+      lastError: o.lastError || cloudCfg?.lastError || null,
+    };
+  });
   const coveredCloudIds = new Set(
     [...Object.values(nodes).map((n) => n.cloudId), ...list.map((o) => o.cloudId)].filter(Boolean)
   );
-  for (const c of store.getCloudNodes()) {
+  for (const c of cloudNodesAll) {
     if (coveredCloudIds.has(c.id)) continue;
     let host = c.wsUrl;
     try {
@@ -459,6 +484,8 @@ function buildOfflineWorkersSnapshot(): OfflineWorkerNode[] {
       origin: 'cloud',
       cloudId: c.id,
       ip: host,
+      wsUrl: c.wsUrl,
+      hooks: summarizeHooksForUi(c.hooks),
       maxConcurrent: 1,
       specs: null,
       lastSeen: c.createdAt,
@@ -1040,6 +1067,78 @@ function normalizeWsUrl(rawUrl: string): string {
   return trimmed;
 }
 
+async function applyCloudHooksAndUpdate(
+  record: CloudNodeRecord,
+  options: { force?: boolean; event: HookEvent }
+): Promise<{ record: CloudNodeRecord; hookResult: HookRunResult }> {
+  const hookResult = await runCloudNodeHooks(record, options);
+  if (!hookResult.ran) {
+    return { record, hookResult };
+  }
+
+  const nextHooks: CloudNodeHooks = {
+    ...(record.hooks || {}),
+    lastHookRunAt: Date.now(),
+    lastHookResult: hookResult.message,
+  };
+
+  let updated = record;
+  if (hookResult.ok) {
+    const patched = store.updateCloudNodeConfig(record.id, {
+      wsUrl: hookResult.changed ? hookResult.wsUrl : record.wsUrl,
+      hooks: nextHooks,
+    });
+    if (patched) updated = patched;
+
+    if (hookResult.changed) {
+      let newHost = updated.wsUrl;
+      try {
+        newHost = new URL(updated.wsUrl).hostname;
+      } catch {
+        // keep raw
+      }
+      for (const off of Object.values(offlineNodes)) {
+        if (off.cloudId === record.id) {
+          off.ip = newHost;
+          off.wsUrl = updated.wsUrl;
+          off.hooks = summarizeHooksForUi(updated.hooks);
+        }
+      }
+      console.log(
+        `Cloud hook [${record.label}] updated endpoint: ${hookResult.oldUrl} -> ${updated.wsUrl} (${hookResult.message})`
+      );
+      broadcastToBrowsers({
+        type: 'cluster_updated',
+        reason: 'cloud_url_resolved',
+        cloudId: record.id,
+        wsUrl: updated.wsUrl,
+        message: hookResult.message,
+      });
+    } else {
+      console.log(`Cloud hook [${record.label}] (${options.event}): ${hookResult.message}`);
+    }
+  } else {
+    const patched = store.updateCloudNodeConfig(record.id, { hooks: nextHooks });
+    if (patched) updated = patched;
+    store.updateCloudNodeState(record.id, { status: 'error', lastError: hookResult.message });
+    for (const off of Object.values(offlineNodes)) {
+      if (off.cloudId === record.id) {
+        off.lastError = hookResult.message;
+        off.hooks = summarizeHooksForUi(updated.hooks);
+      }
+    }
+    console.warn(`Cloud hook [${record.label}] (${options.event}) failed: ${hookResult.message}`);
+    broadcastToBrowsers({
+      type: 'cluster_updated',
+      reason: 'cloud_hook_error',
+      cloudId: record.id,
+      error: hookResult.message,
+    });
+  }
+
+  return { record: updated, hookResult };
+}
+
 function scheduleCloudReconnect(cloudId: string, delayMs?: number) {
   clearCloudReconnect(cloudId);
   const record = store.getCloudNode(cloudId);
@@ -1059,13 +1158,25 @@ function scheduleCloudReconnect(cloudId: string, delayMs?: number) {
     }
   }
 
-  const timer = setTimeout(() => {
+  const timer = setTimeout(async () => {
     cloudReconnectTimers.delete(cloudId);
     const latest = store.getCloudNode(cloudId);
-    if (latest) {
-      console.log(`Auto-reconnecting cloud worker [${latest.label}] (attempt #${attempt})...`);
-      connectCloudNode(latest);
+    if (!latest) return;
+
+    let target = latest;
+    if (hasActiveHooks(latest.hooks)) {
+      const { record: refreshed, hookResult } = await applyCloudHooksAndUpdate(latest, {
+        event: 'reconnect',
+      });
+      target = refreshed;
+      if (hookResult.ran && !hookResult.ok && !target.wsUrl) {
+        scheduleCloudReconnect(cloudId);
+        return;
+      }
     }
+
+    console.log(`Auto-reconnecting cloud worker [${target.label}] -> ${target.wsUrl} (attempt #${attempt})...`);
+    connectCloudNode(target);
   }, effectiveDelay);
   cloudReconnectTimers.set(cloudId, timer);
 }
@@ -1082,7 +1193,14 @@ function connectCloudNode(record: {
     return existing;
   }
 
-  store.updateCloudNodeState(record.id, { status: 'connecting', lastError: null });
+  if (!record.wsUrl || !record.wsUrl.trim()) {
+    store.updateCloudNodeState(record.id, { status: 'error', lastError: 'No WebSocket URL resolved yet' });
+    scheduleCloudReconnect(record.id);
+    return null;
+  }
+
+  // Preserve previous lastError until registration succeeds so the UI keeps showing the real failure
+  store.updateCloudNodeState(record.id, { status: 'connecting' });
   let parsedHost = record.wsUrl;
   try {
     parsedHost = new URL(record.wsUrl).hostname;
@@ -1119,11 +1237,30 @@ function connectCloudNode(record: {
   return ws;
 }
 
-async function addAndConnectSingleCloudNode(input: { label?: string; wsUrl: string; token?: string }) {
-  const normalizedUrl = normalizeWsUrl(input.wsUrl);
-  const parsed = new URL(normalizedUrl);
+async function addAndConnectSingleCloudNode(input: {
+  label?: string;
+  wsUrl?: string;
+  token?: string;
+  hooks?: any;
+}) {
+  const cleanHooks = sanitizeHooksInput(input.hooks);
+  const rawWsUrl = typeof input.wsUrl === 'string' ? input.wsUrl.trim() : '';
+  let normalizedUrl = '';
+  let defaultLabel = '';
+
+  if (rawWsUrl) {
+    normalizedUrl = normalizeWsUrl(rawWsUrl);
+    const parsed = new URL(normalizedUrl);
+    defaultLabel = parsed.host;
+  } else if (hasActiveHooks(cleanHooks)) {
+    defaultLabel = cleanHooks.instanceId || 'cloud-worker';
+  } else {
+    throw new Error('wsUrl is required unless a resolve hook (e.g. AWS EC2 Instance ID or resolveCmd) is configured');
+  }
+
   const id = 'cloud-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
-  const cleanLabel = (typeof input.label === 'string' && input.label.trim()) ? input.label.trim() : parsed.host;
+  const cleanLabel =
+    typeof input.label === 'string' && input.label.trim() ? input.label.trim() : defaultLabel;
   const cleanToken = typeof input.token === 'string' ? input.token.trim() : '';
 
   store.upsertCloudNode({
@@ -1132,9 +1269,32 @@ async function addAndConnectSingleCloudNode(input: { label?: string; wsUrl: stri
     wsUrl: normalizedUrl,
     token: cleanToken,
     status: 'connecting',
+    hooks: cleanHooks,
   });
 
-  connectCloudNode({ id, label: cleanLabel, wsUrl: normalizedUrl, token: cleanToken });
+  let savedRecord = store.getCloudNode(id)!;
+  if (hasActiveHooks(cleanHooks)) {
+    const { record: refreshed, hookResult } = await applyCloudHooksAndUpdate(savedRecord, {
+      force: true,
+      event: 'add',
+    });
+    savedRecord = refreshed;
+    if (!savedRecord.wsUrl) {
+      return {
+        status: 'error' as const,
+        error: hookResult.message || 'Could not resolve cloud worker endpoint via hook',
+        cloudNode: {
+          id,
+          label: cleanLabel,
+          wsUrl: '',
+          hooks: summarizeHooksForUi(savedRecord.hooks),
+          connected: false,
+        },
+      };
+    }
+  }
+
+  connectCloudNode(savedRecord);
 
   const deadline = Date.now() + 3500;
   while (Date.now() < deadline) {
@@ -1145,8 +1305,9 @@ async function addAndConnectSingleCloudNode(input: { label?: string; wsUrl: stri
         cloudNode: {
           id,
           label: cleanLabel,
-          wsUrl: normalizedUrl,
+          wsUrl: savedRecord.wsUrl,
           nodeId: liveNode.nodeId,
+          hooks: summarizeHooksForUi(savedRecord.hooks),
           connected: true,
         },
       };
@@ -1156,7 +1317,13 @@ async function addAndConnectSingleCloudNode(input: { label?: string; wsUrl: stri
       return {
         status: 'error' as const,
         error: saved.lastError || 'Failed to connect to cloud worker',
-        cloudNode: { id, label: cleanLabel, wsUrl: normalizedUrl, connected: false },
+        cloudNode: {
+          id,
+          label: cleanLabel,
+          wsUrl: saved.wsUrl,
+          hooks: summarizeHooksForUi(saved.hooks),
+          connected: false,
+        },
       };
     }
     await new Promise((r) => setTimeout(r, 100));
@@ -1164,7 +1331,13 @@ async function addAndConnectSingleCloudNode(input: { label?: string; wsUrl: stri
 
   return {
     status: 'pending' as const,
-    cloudNode: { id, label: cleanLabel, wsUrl: normalizedUrl, connected: false },
+    cloudNode: {
+      id,
+      label: cleanLabel,
+      wsUrl: savedRecord.wsUrl,
+      hooks: summarizeHooksForUi(savedRecord.hooks),
+      connected: false,
+    },
   };
 }
 
@@ -1181,6 +1354,7 @@ app.get('/cloud-nodes', authMiddleware, (_req: Request, res: Response) => {
         status: isLive ? 'connected' : c.status,
         lastError: isLive ? null : c.lastError,
         hasToken: Boolean(c.token),
+        hooks: summarizeHooksForUi(c.hooks),
         createdAt: c.createdAt,
       };
     });
@@ -1193,17 +1367,19 @@ app.get('/cloud-nodes', authMiddleware, (_req: Request, res: Response) => {
 
 app.post('/cloud-nodes', authMiddleware, async (req: Request, res: Response) => {
   try {
-    const { label, wsUrl, token } = req.body || {};
-    if (!wsUrl || typeof wsUrl !== 'string' || !wsUrl.trim()) {
-      res.status(400).json({ error: 'wsUrl is required (e.g. ws://cloud-ip:8765)' });
+    const { label, wsUrl, token, hooks } = req.body || {};
+    const hasUrl = typeof wsUrl === 'string' && wsUrl.trim().length > 0;
+    const hasHooks = Boolean(hooks && typeof hooks === 'object');
+    if (!hasUrl && !hasHooks) {
+      res.status(400).json({ error: 'wsUrl or hook config is required (e.g. ws://cloud-ip:8765)' });
       return;
     }
 
     let out;
     try {
-      out = await addAndConnectSingleCloudNode({ label, wsUrl, token });
-    } catch {
-      res.status(400).json({ error: `Invalid WebSocket URL: ${wsUrl}` });
+      out = await addAndConnectSingleCloudNode({ label, wsUrl, token, hooks });
+    } catch (err: any) {
+      res.status(400).json({ error: String(err?.message || `Invalid cloud node configuration`) });
       return;
     }
 
@@ -1214,6 +1390,193 @@ app.post('/cloud-nodes', authMiddleware, async (req: Request, res: Response) => 
     res.status(out.status === 'pending' ? 202 : 200).json(out);
   } catch (err) {
     console.error('/cloud-nodes POST error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.patch('/cloud-nodes/:id', authMiddleware, async (req: Request<{ id: string }>, res: Response) => {
+  try {
+    const { id } = req.params;
+    const existing = store.getCloudNode(id);
+    if (!existing) {
+      res.status(404).json({ error: `Cloud node not found: ${id}` });
+      return;
+    }
+
+    const body = req.body || {};
+    const patch: { label?: string; wsUrl?: string; token?: string; hooks?: CloudNodeHooks } = {};
+    if (typeof body.label === 'string' && body.label.trim()) {
+      patch.label = body.label.trim();
+    }
+    if (typeof body.wsUrl === 'string' && body.wsUrl.trim()) {
+      try {
+        const normalized = normalizeWsUrl(body.wsUrl);
+        new URL(normalized);
+        patch.wsUrl = normalized;
+      } catch {
+        res.status(400).json({ error: `Invalid WebSocket URL: ${body.wsUrl}` });
+        return;
+      }
+    }
+    if (typeof body.token === 'string') {
+      patch.token = body.token.trim();
+    }
+    if (body.hooks !== undefined) {
+      try {
+        const clean = sanitizeHooksInput(body.hooks);
+        patch.hooks = {
+          ...clean,
+          lastHookRunAt: existing.hooks?.lastHookRunAt ?? null,
+          lastHookResult: existing.hooks?.lastHookResult ?? null,
+        };
+      } catch (err: any) {
+        res.status(400).json({ error: String(err?.message || 'Invalid hooks configuration') });
+        return;
+      }
+    }
+
+    const updated = store.updateCloudNodeConfig(id, patch)!;
+    resetHookCooldown(id);
+
+    // Tear down old socket and reconnect immediately if requested (default true)
+    if (body.reconnect !== false) {
+      clearCloudReconnect(id);
+      cloudRetryCounts.set(id, 0);
+      const oldSock = activeCloudSockets.get(id);
+      const liveNode = Object.values(nodes).find((n) => n.cloudId === id);
+      if (oldSock) {
+        activeCloudSockets.delete(id);
+        if (liveNode) {
+          rejectActiveTasksForNode(liveNode.nodeId, 'NODE_RECONNECTING');
+          delete nodes[liveNode.nodeId];
+        }
+        try {
+          oldSock.terminate();
+        } catch {
+          // ignore
+        }
+      }
+
+      let target = updated;
+      if (body.runHook !== false && hasActiveHooks(updated.hooks)) {
+        const { record: resolved } = await applyCloudHooksAndUpdate(updated, {
+          force: true,
+          event: 'manual',
+        });
+        target = resolved;
+      }
+      connectCloudNode(target);
+      broadcastToBrowsers({ type: 'cluster_updated', reason: 'cloud_updated', cloudId: id });
+      res.json({
+        status: 'success',
+        cloudNode: {
+          id: target.id,
+          label: target.label,
+          wsUrl: target.wsUrl,
+          nodeId: target.nodeId,
+          hooks: summarizeHooksForUi(target.hooks),
+        },
+      });
+      return;
+    }
+
+    broadcastToBrowsers({ type: 'cluster_updated', reason: 'cloud_updated', cloudId: id });
+    res.json({
+      status: 'success',
+      cloudNode: {
+        id: updated.id,
+        label: updated.label,
+        wsUrl: updated.wsUrl,
+        nodeId: updated.nodeId,
+        hooks: summarizeHooksForUi(updated.hooks),
+      },
+    });
+  } catch (err) {
+    console.error('/cloud-nodes PATCH error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.post('/cloud-nodes/:id/run-hook', authMiddleware, async (req: Request<{ id: string }>, res: Response) => {
+  try {
+    const { id } = req.params;
+    const record =
+      store.getCloudNode(id) ||
+      store.getCloudNodes().find((c) => c.nodeId === id) ||
+      null;
+    if (!record) {
+      res.status(404).json({ error: `Cloud node not found: ${id}` });
+      return;
+    }
+    if (!hasActiveHooks(record.hooks)) {
+      res.status(400).json({ error: 'No hooks configured on this cloud node' });
+      return;
+    }
+
+    resetHookCooldown(record.id);
+    const { record: updated, hookResult } = await applyCloudHooksAndUpdate(record, {
+      force: true,
+      event: 'manual',
+    });
+
+    if (!hookResult.ok) {
+      res.status(502).json({
+        status: 'error',
+        error: hookResult.message,
+        changed: false,
+        wsUrl: updated.wsUrl,
+        hooks: summarizeHooksForUi(updated.hooks),
+      });
+      return;
+    }
+
+    // Reconnect to the resolved URL if not already connected or if URL changed
+    const liveNode = Object.values(nodes).find(
+      (n) => n.cloudId === record.id && n.ws.readyState === WebSocket.OPEN
+    );
+    if (!liveNode || hookResult.changed) {
+      clearCloudReconnect(record.id);
+      cloudRetryCounts.set(record.id, 0);
+      const oldSock = activeCloudSockets.get(record.id) || liveNode?.ws;
+      if (oldSock) {
+        activeCloudSockets.delete(record.id);
+        if (liveNode) {
+          rejectActiveTasksForNode(liveNode.nodeId, 'NODE_RECONNECTING');
+          delete nodes[liveNode.nodeId];
+        }
+        try {
+          oldSock.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      connectCloudNode(updated);
+    }
+
+    const deadline = Date.now() + 3500;
+    let connected = false;
+    while (Date.now() < deadline) {
+      const active = Object.values(nodes).find(
+        (n) => n.cloudId === record.id && n.ws.readyState === WebSocket.OPEN
+      );
+      if (active) {
+        connected = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    res.json({
+      status: 'success',
+      changed: hookResult.changed,
+      oldUrl: hookResult.oldUrl,
+      wsUrl: updated.wsUrl,
+      message: hookResult.message,
+      reconnected: connected,
+      hooks: summarizeHooksForUi(updated.hooks),
+    });
+  } catch (err) {
+    console.error('/cloud-nodes/:id/run-hook error:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -1323,6 +1686,7 @@ app.post('/nodes/:nodeId/reconnect', authMiddleware, async (req: Request<{ nodeI
     if (cloudRecord) {
       clearCloudReconnect(cloudRecord.id);
       cloudRetryCounts.set(cloudRecord.id, 0);
+      resetHookCooldown(cloudRecord.id);
       const oldSock = activeCloudSockets.get(cloudRecord.id) || liveNode?.ws;
       if (oldSock) {
         activeCloudSockets.delete(cloudRecord.id);
@@ -1337,7 +1701,24 @@ app.post('/nodes/:nodeId/reconnect', authMiddleware, async (req: Request<{ nodeI
         }
       }
 
-      connectCloudNode(cloudRecord);
+      let targetCloud = cloudRecord;
+      if (hasActiveHooks(cloudRecord.hooks)) {
+        const { record: resolved, hookResult } = await applyCloudHooksAndUpdate(cloudRecord, {
+          force: true,
+          event: 'manual',
+        });
+        targetCloud = resolved;
+        if (!hookResult.ok) {
+          res.status(502).json({
+            status: 'error',
+            error: hookResult.message,
+            reconnected: false,
+          });
+          return;
+        }
+      }
+
+      connectCloudNode(targetCloud);
       const deadline = Date.now() + 3500;
       while (Date.now() < deadline) {
         const reconnected = Object.values(nodes).find(
@@ -1681,8 +2062,11 @@ function attachSocketHandlers(
       if (activeCloudSockets.get(opts.cloudId) === ws) {
         activeCloudSockets.delete(opts.cloudId);
       }
-      if (store.getCloudNode(opts.cloudId)) {
-        store.updateCloudNodeState(opts.cloudId, { status: 'disconnected' });
+      const existingCloud = store.getCloudNode(opts.cloudId);
+      if (existingCloud) {
+        if (existingCloud.status !== 'error') {
+          store.updateCloudNodeState(opts.cloudId, { status: 'disconnected' });
+        }
       } else {
         closedCloudId = undefined;
       }
@@ -2455,9 +2839,15 @@ async function startServer() {
   });
   startSinglePortGateway();
 
-  // Reconnect any saved cloud server workers on startup
+  // Reconnect any saved cloud server workers on startup (running resolve hooks first if configured)
   for (const cloudRecord of store.getCloudNodes()) {
-    connectCloudNode(cloudRecord);
+    if (hasActiveHooks(cloudRecord.hooks)) {
+      applyCloudHooksAndUpdate(cloudRecord, { force: true, event: 'startup' })
+        .then(({ record }) => connectCloudNode(record))
+        .catch(() => connectCloudNode(cloudRecord));
+    } else {
+      connectCloudNode(cloudRecord);
+    }
   }
 }
 

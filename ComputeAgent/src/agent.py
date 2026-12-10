@@ -9,6 +9,7 @@ import ipaddress
 import multiprocessing
 import queue
 import secrets
+import subprocess
 import urllib.parse
 import urllib.request
 
@@ -394,13 +395,44 @@ class StreamingCapture:
             self.sender_thread.join(timeout=1.0)
 
 
+def _load_or_create_node_id(node_name: str) -> str:
+    explicit = os.getenv("CF_NODE_ID", "").strip()
+    if explicit:
+        return explicit
+
+    safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in node_name)[:48] or "worker"
+    id_file = os.getenv("CF_NODE_ID_FILE", "").strip()
+    if not id_file:
+        id_file = os.path.join(os.path.expanduser("~"), ".computefabric", f"node_id_{safe_name}")
+
+    try:
+        if os.path.isfile(id_file):
+            with open(id_file, "r", encoding="utf-8") as fh:
+                saved = fh.read().strip()
+            if saved:
+                return saved
+    except Exception:
+        pass
+
+    generated = f"{node_name}-{''.join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(6))}"
+    try:
+        os.makedirs(os.path.dirname(id_file), exist_ok=True)
+        with open(id_file, "w", encoding="utf-8") as fh:
+            fh.write(generated + "\n")
+    except Exception:
+        pass
+    return generated
+
+
 NODE_NAME = os.getenv("CF_NODE_NAME") or socket.gethostname() or "worker"
-NODE_ID = os.getenv("CF_NODE_ID") or f"{NODE_NAME}-{''.join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(6))}"
+NODE_ID = _load_or_create_node_id(NODE_NAME)
 CLUSTER_TOKEN = os.getenv("CF_CLUSTER_TOKEN", "")
 COMM_SERVER_URL = os.getenv("COMM_SERVER_URL", "").strip()
 AGENT_MODE = os.getenv("CF_AGENT_MODE", "client").strip().lower()
 LISTEN_HOST = os.getenv("CF_LISTEN_HOST", "0.0.0.0").strip()
 LISTEN_PORT = int(os.getenv("CF_LISTEN_PORT", "8765"))
+ON_START_HOOK = os.getenv("CF_ON_START_HOOK", "").strip()
+ON_DISCONNECT_HOOK = os.getenv("CF_ON_DISCONNECT_HOOK", "").strip()
 DISCOVERY_PORT = int(os.getenv("CF_DISCOVERY_PORT", "5381"))
 DISCOVERY_SUBNET = os.getenv("CF_DISCOVERY_SUBNET", "").strip()
 HEAD_CANDIDATES = os.getenv("CF_HEAD_CANDIDATES", "").strip()
@@ -1286,10 +1318,49 @@ class _ServerWsAdapter:
             pass
 
 
+def run_lifecycle_hook(event: str, command: str, timeout: float = 15.0) -> bool:
+    """Run an optional worker lifecycle hook command safely without crashing the worker."""
+    cmd = (command or "").strip()
+    if not cmd:
+        return True
+    env = {
+        **os.environ,
+        "CF_HOOK_EVENT": event,
+        "CF_NODE_ID": NODE_ID,
+        "CF_NODE_NAME": NODE_NAME,
+        "CF_AGENT_MODE": AGENT_MODE,
+        "CF_LISTEN_PORT": str(LISTEN_PORT),
+    }
+    try:
+        agent_log(f"[Hook:{event}] Running: {cmd}")
+        res = subprocess.run(
+            cmd,
+            shell=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+        out = (res.stdout or "").strip()
+        err = (res.stderr or "").strip()
+        if out:
+            agent_log(f"[Hook:{event}] stdout: {out[:400]}")
+        if res.returncode != 0:
+            agent_log(f"[Hook:{event}] exited {res.returncode}: {err[:400]}")
+            return False
+        return True
+    except Exception as exc:
+        agent_log(f"[Hook:{event}] error: {exc}")
+        return False
+
+
 def _start_server_mode():
     import websockets
 
-    agent_log(f"[Server Mode] Listening for Head connection on ws://{LISTEN_HOST}:{LISTEN_PORT}")
+    bind_host = LISTEN_HOST
+    agent_log(f"[Server Mode] Listening for Head connection on ws://{bind_host}:{LISTEN_PORT}")
 
     async def handle_head(ws):
         headers = getattr(getattr(ws, "request", None), "headers", None) or getattr(ws, "request_headers", {})
@@ -1302,7 +1373,7 @@ def _start_server_mode():
         adapter = _ServerWsAdapter(ws, loop)
         state.is_connected = True
         state.active_ws = adapter
-        state.server_url = f"listen://{LISTEN_HOST}:{LISTEN_PORT}"
+        state.server_url = f"listen://{bind_host}:{LISTEN_PORT}"
         state.last_heartbeat = time.time()
 
         try:
@@ -1324,10 +1395,26 @@ def _start_server_mode():
                         q.put_nowait({"statusCode": 503, "body": {"error": "Head disconnected"}})
                     except Exception:
                         pass
+            if ON_DISCONNECT_HOOK and not state.evicted:
+                threading.Thread(
+                    target=run_lifecycle_hook,
+                    args=("disconnect", ON_DISCONNECT_HOOK),
+                    daemon=True,
+                ).start()
 
     async def run_ws_server():
-        async with websockets.serve(handle_head, LISTEN_HOST, LISTEN_PORT, max_size=64 * 1024 * 1024):
-            await asyncio.Future()
+        nonlocal bind_host
+        try:
+            async with websockets.serve(handle_head, bind_host, LISTEN_PORT, max_size=64 * 1024 * 1024):
+                await asyncio.Future()
+        except OSError:
+            if bind_host == "::":
+                agent_log("[Server Mode] IPv6 bind '::' unavailable; falling back to 0.0.0.0")
+                bind_host = "0.0.0.0"
+                async with websockets.serve(handle_head, bind_host, LISTEN_PORT, max_size=64 * 1024 * 1024):
+                    await asyncio.Future()
+            else:
+                raise
 
     while not state.evicted:
         try:
@@ -1338,6 +1425,9 @@ def _start_server_mode():
 
 
 def start_agent():
+    if ON_START_HOOK:
+        run_lifecycle_hook("start", ON_START_HOOK)
+
     if AGENT_MODE == "server":
         _start_server_mode()
         return
@@ -1366,6 +1456,12 @@ def start_agent():
                         except Exception:
                             pass
                 agent_log("Disconnected from server.")
+                if ON_DISCONNECT_HOOK and not state.evicted:
+                    threading.Thread(
+                        target=run_lifecycle_hook,
+                        args=("disconnect", ON_DISCONNECT_HOOK),
+                        daemon=True,
+                    ).start()
 
             def on_open(ws):
                 state.is_connected = True

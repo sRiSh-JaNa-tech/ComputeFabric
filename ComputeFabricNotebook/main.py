@@ -624,18 +624,25 @@ def _proxy_comm(method: str, path: str, payload=None, *, params=None, json_body=
 @app.route("/api/cloud-nodes", methods=["GET", "POST"])
 def api_cloud_nodes():
     if request.method == "POST":
-        return _proxy_comm("POST", "/cloud-nodes", request.get_json(silent=True) or {}, timeout=10)
+        return _proxy_comm("POST", "/cloud-nodes", request.get_json(silent=True) or {}, timeout=20)
     return _proxy_comm("GET", "/cloud-nodes")
 
 
 @app.route("/api/cloud-nodes/batch", methods=["POST"])
 def api_cloud_nodes_batch():
-    return _proxy_comm("POST", "/cloud-nodes/batch", request.get_json(silent=True) or {}, timeout=15)
+    return _proxy_comm("POST", "/cloud-nodes/batch", request.get_json(silent=True) or {}, timeout=20)
 
 
-@app.route("/api/cloud-nodes/<cloud_id>", methods=["DELETE"])
-def api_delete_cloud_node(cloud_id):
+@app.route("/api/cloud-nodes/<cloud_id>", methods=["PATCH", "DELETE"])
+def api_modify_cloud_node(cloud_id):
+    if request.method == "PATCH":
+        return _proxy_comm("PATCH", f"/cloud-nodes/{cloud_id}", request.get_json(silent=True) or {}, timeout=20)
     return _proxy_comm("DELETE", f"/cloud-nodes/{cloud_id}")
+
+
+@app.route("/api/cloud-nodes/<cloud_id>/run-hook", methods=["POST"])
+def api_run_cloud_node_hook(cloud_id):
+    return _proxy_comm("POST", f"/cloud-nodes/{cloud_id}/run-hook", request.get_json(silent=True) or {}, timeout=20)
 
 
 @app.route("/api/nodes/<node_id>/remove", methods=["POST"])
@@ -645,7 +652,7 @@ def api_remove_node(node_id):
 
 @app.route("/api/nodes/<node_id>/reconnect", methods=["POST"])
 def api_reconnect_node(node_id):
-    return _proxy_comm("POST", f"/nodes/{node_id}/reconnect", request.get_json(silent=True) or {})
+    return _proxy_comm("POST", f"/nodes/{node_id}/reconnect", request.get_json(silent=True) or {}, timeout=20)
 
 
 @app.route("/api/nodes/blocked", methods=["GET"])

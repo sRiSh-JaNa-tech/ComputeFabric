@@ -37,6 +37,10 @@ def _cmd_run(args):
         env["CF_NODE_NAME"] = args.name
     if args.max_concurrent is not None:
         env["CF_MAX_CONCURRENT_TASKS"] = str(args.max_concurrent)
+    if getattr(args, "on_start", ""):
+        env["CF_ON_START_HOOK"] = args.on_start
+    if getattr(args, "on_disconnect", ""):
+        env["CF_ON_DISCONNECT_HOOK"] = args.on_disconnect
 
     if args.no_supervisor:
         os.environ.update(env)
@@ -142,7 +146,16 @@ def _cmd_doctor(_args):
 def _cmd_systemd(args):
     exec_bin = shutil.which("cf-cloud-worker") or f"{sys.executable} -m computefabric_cloud.cli"
     mode_flag = f"--mode {args.mode}"
-    port_flag = f"--listen-port {args.listen_port}" if args.mode == "server" else f"--head-url {args.head_url}"
+    port_flag = (
+        f"--listen-host {args.listen_host} --listen-port {args.listen_port}"
+        if args.mode == "server"
+        else f"--head-url {args.head_url}"
+    )
+    extra_env = ""
+    if getattr(args, "on_start", ""):
+        extra_env += f'\nEnvironment="CF_ON_START_HOOK={args.on_start}"'
+    if getattr(args, "on_disconnect", ""):
+        extra_env += f'\nEnvironment="CF_ON_DISCONNECT_HOOK={args.on_disconnect}"'
     unit = f"""[Unit]
 Description=ComputeFabric Nonstop Self-Healing Worker
 After=network-online.target
@@ -155,7 +168,7 @@ ExecStart={exec_bin} run {mode_flag} {port_flag} --port {args.port} --token {arg
 Restart=always
 RestartSec=3
 StartLimitIntervalSec=0
-Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONUNBUFFERED=1{extra_env}
 
 [Install]
 WantedBy=multi-user.target
@@ -190,6 +203,8 @@ def main(argv=None):
         p.add_argument("--origin", default="", help="Origin tag (cloud or lan)")
         p.add_argument("--max-concurrent", type=int, default=None, help="Max concurrent tasks")
         p.add_argument("--gpu-per-task", action="store_true", help="Pin CUDA_VISIBLE_DEVICES round-robin per parallel task")
+        p.add_argument("--on-start", default=os.getenv("CF_ON_START_HOOK", ""), help="Optional shell hook command to run on worker startup/boot")
+        p.add_argument("--on-disconnect", default=os.getenv("CF_ON_DISCONNECT_HOOK", ""), help="Optional shell hook command to run when Head disconnects")
 
     p_run = sub.add_parser("run", help="Run a nonstop supervised ComputeFabric worker")
     add_common_flags(p_run)

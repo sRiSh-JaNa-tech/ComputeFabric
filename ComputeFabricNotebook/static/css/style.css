@@ -3466,6 +3466,40 @@ li.CodeMirror-hint-active {
     gap: 4px;
 }
 
+.cloud-hook-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.cloud-hook-row {
+    display: grid;
+    grid-template-columns: 150px 1fr;
+    align-items: center;
+    gap: 8px;
+}
+
+.cloud-hook-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+}
+
+.cloud-hook-full {
+    grid-column: 1 / -1;
+}
+
+.cloud-hook-status {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    color: var(--text-secondary);
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background-color: var(--bg-input);
+    word-break: break-word;
+}
+
 /* ── Patch Manager & Systems Manager Tabbed Modal ───────────────────────── */
 
 .ops-modal-dialog {

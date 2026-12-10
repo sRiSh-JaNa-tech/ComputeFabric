@@ -1673,9 +1673,40 @@ function toggleCloudAddPanel() {
 
 function toggleCloudBulkMode(isBulk) {
     const singleEl = document.getElementById('cloud-single-fields');
+    const hookRowEl = document.getElementById('cloud-hook-section');
     const bulkEl = document.getElementById('cloud-bulk-fields');
     if (singleEl) singleEl.classList.toggle('hidden', isBulk);
+    if (hookRowEl) hookRowEl.classList.toggle('hidden', isBulk);
     if (bulkEl) bulkEl.classList.toggle('hidden', !isBulk);
+}
+
+function toggleCloudHookProvider(provider, prefix = 'cloud') {
+    const awsEl = document.getElementById(`${prefix}-hook-aws-fields`);
+    const customEl = document.getElementById(`${prefix}-hook-custom-fields`);
+    if (awsEl) awsEl.classList.toggle('hidden', provider !== 'aws-ec2');
+    if (customEl) customEl.classList.toggle('hidden', provider !== 'custom');
+}
+
+function readCloudHooksForm(prefix = 'cloud') {
+    const provider = document.getElementById(`${prefix}-hook-provider`)?.value || 'none';
+    if (provider === 'aws-ec2') {
+        return {
+            provider: 'aws-ec2',
+            instanceId: document.getElementById(`${prefix}-hook-instance-id`)?.value?.trim() || '',
+            region: document.getElementById(`${prefix}-hook-region`)?.value?.trim() || '',
+            securityGroupId: document.getElementById(`${prefix}-hook-sg-id`)?.value?.trim() || '',
+            wsPort: Number(document.getElementById(`${prefix}-hook-port`)?.value || 8765) || 8765,
+        };
+    }
+    if (provider === 'custom') {
+        return {
+            provider: 'custom',
+            resolveCmd: document.getElementById(`${prefix}-hook-resolve-cmd`)?.value?.trim() || '',
+            preConnectCmd: document.getElementById(`${prefix}-hook-preconnect-cmd`)?.value?.trim() || '',
+            wsPort: Number(document.getElementById(`${prefix}-hook-port`)?.value || 8765) || 8765,
+        };
+    }
+    return { provider: 'none' };
 }
 
 async function copyCloudCommand(text) {
@@ -1718,14 +1749,16 @@ async function submitCloudServerForm(event) {
         } else {
             const label = document.getElementById('cloud-label-input')?.value?.trim() || '';
             const wsUrl = document.getElementById('cloud-url-input')?.value?.trim() || '';
-            if (!wsUrl) {
-                showToast('Cloud WebSocket URL is required', 'warning');
+            const hooks = readCloudHooksForm('cloud');
+            const hasHook = hooks.provider !== 'none';
+            if (!wsUrl && !hasHook) {
+                showToast('Enter a WebSocket URL or configure an Auto-Reconnect Hook', 'warning');
                 return;
             }
             const res = await fetch('/api/cloud-nodes', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ label, wsUrl, token })
+                body: JSON.stringify({ label, wsUrl, token, hooks })
             });
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || 'Failed to connect cloud server');
@@ -1744,6 +1777,110 @@ async function submitCloudServerForm(event) {
             submitBtn.textContent = 'Connect';
         }
     }
+}
+
+async function runCloudNodeHookNow(cloudId, label) {
+    showToast(`Running hook for ${label}…`, 'info');
+    try {
+        const res = await fetch(`/api/cloud-nodes/${encodeURIComponent(cloudId)}/run-hook`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({})
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Hook failed');
+        const msg = data.changed
+            ? `Updated ${label} → ${data.wsUrl}${data.reconnected ? ' (connected)' : ''}`
+            : (data.message || `Hook ran for ${label}`);
+        showToast(msg, data.reconnected ? 'success' : 'info');
+        await fetchAndShowAgents();
+    } catch (err) {
+        showToast(err.message || `Hook failed for ${label}`, 'error');
+        await fetchAndShowAgents(true);
+    }
+}
+
+function openCloudHooksModal(cloudId) {
+    const cloud = (savedCloudNodes || []).find(c => c.id === cloudId);
+    if (!cloud) {
+        showToast('Cloud node configuration not found', 'warning');
+        return;
+    }
+    const h = cloud.hooks || {};
+    const provider = h.provider || 'none';
+    const existing = document.getElementById('cloud-hooks-modal');
+    if (existing) existing.remove();
+
+    const modal = document.createElement('div');
+    modal.id = 'cloud-hooks-modal';
+    modal.className = 'modal-backdrop';
+    modal.addEventListener('click', (e) => {
+        if (e.target === modal) modal.remove();
+    });
+    modal.innerHTML = `
+        <div class="modal-dialog wb-modal-dialog" role="dialog" aria-modal="true" aria-label="Cloud Hooks">
+            <div class="modal-header">
+                <div class="modal-title-group">
+                    <h2 class="modal-title">Cloud Endpoint &amp; Reconnect Hooks</h2>
+                    <span class="modal-subtitle">${escapeHtml(cloud.label)} (${escapeHtml(cloud.id)})</span>
+                </div>
+                <button type="button" class="icon-btn" onclick="document.getElementById('cloud-hooks-modal')?.remove()" aria-label="Close">
+                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+            </div>
+            <form id="cloud-hooks-edit-form" class="modal-body wb-modal-body">
+                <div class="wb-save-field">
+                    <label class="form-label">WebSocket URL</label>
+                    <input type="text" id="edit-cloud-url" class="cloud-input" value="${escapeHtml(cloud.wsUrl || '')}" placeholder="ws://cloud-ip:8765" />
+                </div>
+                <div class="wb-save-field">
+                    <label class="form-label">Auto-Reconnect Hook Provider (Zero-Account / Free)</label>
+                    <select id="edit-hook-provider" class="cloud-input" onchange="toggleCloudHookProvider(this.value, 'edit')">
+                        <option value="none" ${provider === 'none' ? 'selected' : ''}>None (Static URL)</option>
+                        <option value="aws-ec2" ${provider === 'aws-ec2' ? 'selected' : ''}>AWS EC2 (Resolve IP by Instance ID via AWS CLI)</option>
+                        <option value="custom" ${provider === 'custom' ? 'selected' : ''}>Custom Shell Hook (Resolve Command)</option>
+                    </select>
+                </div>
+                <div id="edit-hook-aws-fields" class="cloud-hook-grid ${provider === 'aws-ec2' ? '' : 'hidden'}">
+                    <input type="text" id="edit-hook-instance-id" class="cloud-input" value="${escapeHtml(h.instanceId || '')}" placeholder="EC2 Instance ID (e.g. i-0051ebf23db0822d7)" />
+                    <input type="text" id="edit-hook-region" class="cloud-input" value="${escapeHtml(h.region || '')}" placeholder="AWS Region (optional, e.g. us-east-1)" />
+                    <input type="text" id="edit-hook-sg-id" class="cloud-input" value="${escapeHtml(h.securityGroupId || '')}" placeholder="Security Group ID (optional, auto-allow Head IP)" />
+                    <input type="number" id="edit-hook-port" class="cloud-input" value="${escapeHtml(String(h.wsPort || 8765))}" placeholder="Worker Port (8765)" />
+                </div>
+                <div id="edit-hook-custom-fields" class="cloud-hook-grid ${provider === 'custom' ? '' : 'hidden'}">
+                    <input type="text" id="edit-hook-resolve-cmd" class="cloud-input cloud-hook-full" value="${escapeHtml(h.resolveCmd || '')}" placeholder="Resolve command (prints new IP or ws://... to stdout)" />
+                    <input type="text" id="edit-hook-preconnect-cmd" class="cloud-input cloud-hook-full" value="${escapeHtml(h.preConnectCmd || '')}" placeholder="Pre-connect command (optional, e.g. firewall sync or ssh -R)" />
+                </div>
+                ${h.lastHookResult ? `<div class="cloud-hook-status">Last hook: ${escapeHtml(h.lastHookResult)}</div>` : ''}
+                <div class="wb-modal-footer">
+                    ${h.hasResolveHook || h.hasPreConnectHook ? `<button type="button" class="worker-secondary-btn" onclick="document.getElementById('cloud-hooks-modal')?.remove(); runCloudNodeHookNow('${escapeHtml(cloud.id)}', '${escapeHtml(cloud.label).replace(/'/g, "\\'")}')">Run Hook Now</button>` : ''}
+                    <button type="button" class="worker-secondary-btn" onclick="document.getElementById('cloud-hooks-modal')?.remove()">Cancel</button>
+                    <button type="submit" class="worker-run-btn">Save &amp; Reconnect</button>
+                </div>
+            </form>
+        </div>
+    `;
+    modal.querySelector('#cloud-hooks-edit-form')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const wsUrl = modal.querySelector('#edit-cloud-url')?.value?.trim() || '';
+        const hooks = readCloudHooksForm('edit');
+        try {
+            const res = await fetch(`/api/cloud-nodes/${encodeURIComponent(cloud.id)}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ wsUrl: wsUrl || undefined, hooks, reconnect: true, runHook: true })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Failed to update cloud node');
+            modal.remove();
+            showToast(`Updated ${cloud.label}; reconnecting…`, 'success');
+            await fetchAndShowAgents();
+        } catch (err) {
+            showToast(err.message || 'Update failed', 'error');
+        }
+    });
+    document.body.appendChild(modal);
+    requestAnimationFrame(() => modal.classList.add('open'));
 }
 
 async function removeClusterNode(nodeId, nodeName, blockNode = false) {
@@ -1871,6 +2008,11 @@ function renderWorkerCard(agent, isOffline = false) {
 
     const safeId = escapeHtml(agent.nodeId);
     const safeName = escapeHtml(agent.nodeName || agent.nodeId);
+    const safeCloudId = agent.cloudId ? escapeHtml(agent.cloudId) : '';
+    const hookInfo = agent.hooks || null;
+    const hookTag = hookInfo && hookInfo.provider && hookInfo.provider !== 'none'
+        ? `<span class="ops-mini-pill" title="${escapeHtml(hookInfo.lastHookResult || hookInfo.instanceId || hookInfo.provider)}">HOOK: ${escapeHtml(hookInfo.provider)}</span>`
+        : '';
 
     return `
         <div class="worker-card ${isOffline ? 'is-offline' : ''}">
@@ -1880,6 +2022,7 @@ function renderWorkerCard(agent, isOffline = false) {
                     <span class="worker-name">${safeName}</span>
                     <span class="worker-origin-tag ${origin}">${originLabel}</span>
                     ${gpus.length > 0 ? `<span class="worker-origin-tag gpu">${gpus.length} GPU</span>` : ''}
+                    ${hookTag}
                     ${rt && rt.pythonMinor ? `<span class="ops-mini-pill">Py ${escapeHtml(rt.pythonMinor)}</span>` : ''}
                     ${nodeTags.map(t => `<span class="ops-mini-pill">@${escapeHtml(t)}</span>`).join('')}
                     <span class="worker-id">${safeId} &middot; ${escapeHtml(agent.ip || 'LAN')}</span>
@@ -1889,7 +2032,8 @@ function renderWorkerCard(agent, isOffline = false) {
                     <span class="worker-ping">${isOffline ? 'Last' : 'Ping'} ${escapeHtml(lastSeen)}</span>
                     ${isOffline ? '' : `<button type="button" class="worker-run-btn" onclick="runRemoteOnNode('${safeId}')">Run Active Cell</button>`}
                     ${isOffline ? '' : `<button type="button" class="worker-secondary-btn" onclick="opsToggleDrain('${safeId}', ${!isDraining})" title="${isDraining ? 'Resume scheduling tasks' : 'Drain worker (no new tasks)'}">${isDraining ? 'Resume' : 'Drain'}</button>`}
-                    <button type="button" class="worker-reconnect-btn" onclick="reconnectClusterNode('${safeId}', '${safeName}')" title="Reconnect worker">Reconnect</button>
+                    ${safeCloudId ? `<button type="button" class="worker-secondary-btn" onclick="openCloudHooksModal('${safeCloudId}')" title="Configure auto-reconnect hooks or edit URL">Hooks</button>` : ''}
+                    <button type="button" class="worker-reconnect-btn" onclick="reconnectClusterNode('${safeId}', '${safeName}')" title="Reconnect worker (runs resolve hook if configured)">Reconnect</button>
                     <button type="button" class="worker-remove-btn" onclick="removeClusterNode('${safeId}', '${safeName}', false)" title="Evict device from cluster">Remove</button>
                     <button type="button" class="worker-block-btn" onclick="removeClusterNode('${safeId}', '${safeName}', true)" title="Evict and block device from reconnecting">Block</button>
                 </div>
@@ -1949,8 +2093,28 @@ function showAgentsModal(agents, disconnected = [], cloudNodes = [], blockedNode
             </div>
             <form class="cloud-form" onsubmit="submitCloudServerForm(event)">
                 <div id="cloud-single-fields" class="cloud-form-grid">
-                    <input type="text" id="cloud-label-input" class="cloud-input" placeholder="Label (e.g. aws-a100)" />
-                    <input type="text" id="cloud-url-input" class="cloud-input" placeholder="ws://cloud-ip:8765 or wss://..." />
+                    <input type="text" id="cloud-label-input" class="cloud-input" placeholder="Label (e.g. aws-t3micro-1)" />
+                    <input type="text" id="cloud-url-input" class="cloud-input" placeholder="ws://cloud-ip:8765 (optional if hook set)" />
+                </div>
+                <div id="cloud-hook-section" class="cloud-hook-section">
+                    <div class="cloud-hook-row">
+                        <label class="form-label" for="cloud-hook-provider">Auto-Reconnect Hook</label>
+                        <select id="cloud-hook-provider" class="cloud-input" onchange="toggleCloudHookProvider(this.value, 'cloud')">
+                            <option value="none">None (Static URL)</option>
+                            <option value="aws-ec2">AWS EC2 (Resolve IP by Instance ID)</option>
+                            <option value="custom">Custom Command Hook</option>
+                        </select>
+                    </div>
+                    <div id="cloud-hook-aws-fields" class="cloud-hook-grid hidden">
+                        <input type="text" id="cloud-hook-instance-id" class="cloud-input" placeholder="Instance ID (e.g. i-0051ebf23db0822d7)" />
+                        <input type="text" id="cloud-hook-region" class="cloud-input" placeholder="Region (optional)" />
+                        <input type="text" id="cloud-hook-sg-id" class="cloud-input" placeholder="Security Group ID (optional, sync Head IP)" />
+                        <input type="number" id="cloud-hook-port" class="cloud-input" value="8765" placeholder="Port (8765)" />
+                    </div>
+                    <div id="cloud-hook-custom-fields" class="cloud-hook-grid hidden">
+                        <input type="text" id="cloud-hook-resolve-cmd" class="cloud-input cloud-hook-full" placeholder="Resolve command (prints new IP or ws://... to stdout)" />
+                        <input type="text" id="cloud-hook-preconnect-cmd" class="cloud-input cloud-hook-full" placeholder="Pre-connect command (optional)" />
+                    </div>
                 </div>
                 <div id="cloud-bulk-fields" class="cloud-bulk-fields hidden">
                     <input type="text" id="cloud-bulk-prefix" class="cloud-input" placeholder="Label prefix (e.g. gpu-cluster)" value="gpu-cluster" />
