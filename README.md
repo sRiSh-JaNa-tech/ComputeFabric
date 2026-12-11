@@ -4,18 +4,21 @@
   <p><strong>Pool idle laptops, GPU desktops, and cloud VMs into one distributed Python notebook cluster — without Kubernetes, SSH tunnels, or firewall config.</strong></p>
 
   <p>
+    <a href="https://computefabric.pages.dev/"><strong>Website</strong></a>
+    &nbsp;&nbsp;·&nbsp;&nbsp;
+    <a href="https://computefabric.pages.dev/docs">Docs</a>
+    &nbsp;&nbsp;·&nbsp;&nbsp;
     <a href="#how-it-works">How It Works</a>
     &nbsp;&nbsp;·&nbsp;&nbsp;
     <a href="#quick-start">Quick Start</a>
     &nbsp;&nbsp;·&nbsp;&nbsp;
-    <a href="#distributing-python-with-cf">Python API</a>
-    &nbsp;&nbsp;·&nbsp;&nbsp;
-    <a href="architecture.md">Full Architecture</a>
+    <a href="architecture.md">Architecture</a>
     &nbsp;&nbsp;·&nbsp;&nbsp;
     <a href="https://github.com/sponsors/sRiSh-JaNa-tech">Sponsor</a>
   </p>
 
   <p>
+    <a href="https://computefabric.pages.dev/"><img src="https://img.shields.io/badge/Website-computefabric.pages.dev-0284c7?style=flat-square&logo=cloudflarepages&logoColor=white" alt="ComputeFabric Website" /></a>
     <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Release-v0.2.0-34d399?style=flat-square" alt="Release v0.2.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-0284c7?style=flat-square" alt="Apache 2.0 License" /></a>
     <img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
