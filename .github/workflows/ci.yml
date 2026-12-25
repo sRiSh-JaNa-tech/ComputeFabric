@@ -44,7 +44,7 @@ jobs:
         working-directory: computefabric/comm_server
         run: npm ci && npm run build
       - name: Install Python dependencies
-        run: pip install -e .
+        run: pip install -e . pandas
       - name: Check JS syntax
         run: |
           for f in ComputeFabricNotebook/static/js/*.js; do
