@@ -1,0 +1,155 @@
+name: Release Windows Setup Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to build/publish (e.g. v0.2.0). Leave empty to build artifact only."
+        required: false
+        default: ""
+      include_ml:
+        description: "Preinstall optional ML packages (pandas, scikit-learn, seaborn, xgboost, optuna)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-setup:
+    name: Build Windows Setup (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 (build toolchain)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: computefabric/comm_server/package-lock.json
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Resolve version and target tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = ""
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.release_tag }}" -ne "") {
+            $tag = "${{ inputs.release_tag }}".Trim()
+          }
+
+          if ($tag -match '^v?(\d+\.\d+\.\d+.*)$') {
+            $version = $Matches[1]
+          } else {
+            $pyproject = Get-Content "computefabric/pyproject.toml" -Raw
+            if ($pyproject -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+            } else {
+              $version = "0.2.0"
+            }
+          }
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved version=$version, tag=$tag"
+
+      - name: Build self-contained Windows Setup (.exe)
+        shell: pwsh
+        run: |
+          $argsList = @("-Version", "${{ steps.meta.outputs.version }}")
+          if ("${{ inputs.include_ml }}" -eq "true") {
+            $argsList += "-IncludeML"
+          }
+          & .\computefabric\installer\windows\build_windows_installer.ps1 @argsList
+
+      - name: End-to-end silent install, launch, and uninstall test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installDir = Join-Path $env:RUNNER_TEMP "ComputeFabric-InstallTest"
+          $tmpData    = Join-Path $env:RUNNER_TEMP "cf-e2e-data"
+          $tmpWs      = Join-Path $env:RUNNER_TEMP "cf-e2e-ws"
+          New-Item -ItemType Directory -Force -Path $tmpData, $tmpWs | Out-Null
+
+          $setupExe = Resolve-Path "computefabric\dist\ComputeFabric-Setup-win-x64.exe"
+          Write-Host "Running silent install to $installDir..."
+          $p = Start-Process -FilePath $setupExe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=`"$installDir`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Silent install failed with exit code $($p.ExitCode)" }
+
+          $cfCmd = Join-Path $installDir "bin\computefabric.cmd"
+          if (-not (Test-Path $cfCmd)) { throw "Installed CLI wrapper missing: $cfCmd" }
+
+          # Test installed app with isolated PATH (no system Python/Node)
+          $origPath = $env:PATH
+          try {
+            $env:PATH             = "$env:SystemRoot\System32;$env:SystemRoot"
+            $env:CF_DATA_DIR      = $tmpData
+            $env:CF_WORKSPACE_DIR = $tmpWs
+
+            & $cfCmd start --no-browser --port 19890 --workspace $tmpWs
+            if ($LASTEXITCODE -ne 0) { throw "Installed computefabric.cmd failed to start" }
+
+            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:19890/health" -UseBasicParsing -TimeoutSec 10
+            if ($resp.StatusCode -ne 200) { throw "Installed app /health returned $($resp.StatusCode)" }
+
+            & $cfCmd stop
+            if ($LASTEXITCODE -ne 0) { throw "Installed computefabric.cmd failed to stop" }
+            Write-Host "Installed app E2E check PASSED!" -ForegroundColor Green
+          } finally {
+            $env:PATH = $origPath
+          }
+
+          $unins = Join-Path $installDir "unins000.exe"
+          if (-not (Test-Path $unins)) { throw "Uninstaller missing: $unins" }
+          $u = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($u.ExitCode)" }
+          Write-Host "Silent uninstall PASSED!" -ForegroundColor Green
+
+      - name: Upload installer build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ComputeFabric-Windows-Setup-${{ steps.meta.outputs.version }}
+          path: |
+            computefabric/dist/ComputeFabric-Setup-win-x64.exe
+            computefabric/dist/ComputeFabric-Setup-${{ steps.meta.outputs.version }}-win-x64.exe
+            computefabric/dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish installer assets to GitHub Release
+        if: steps.meta.outputs.tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $version = "${{ steps.meta.outputs.version }}"
+          $files = @(
+            "computefabric/dist/ComputeFabric-Setup-win-x64.exe",
+            "computefabric/dist/ComputeFabric-Setup-$version-win-x64.exe",
+            "computefabric/dist/SHA256SUMS.txt"
+          )
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Uploading installers to existing release $tag..."
+            gh release upload $tag @files --clobber
+          } else {
+            Write-Host "Creating new GitHub Release $tag..."
+            gh release create $tag @files --title "ComputeFabric $tag" --generate-notes
+          }

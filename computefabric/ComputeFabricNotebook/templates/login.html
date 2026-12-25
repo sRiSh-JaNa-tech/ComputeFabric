@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ComputeFabric Notebook — Sign In</title>
+    <link rel="icon" type="image/x-icon" href="/static/images/favicon.ico">
+    <link rel="stylesheet" href="/static/css/style.css?v=20261212">
+    <style>
+        body {
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+            background-color: var(--bg-canvas);
+        }
+        .login-card {
+            width: 100%;
+            max-width: 440px;
+            background-color: var(--bg-surface);
+            border: 1px solid var(--border-strong);
+            border-radius: 10px;
+            padding: 28px;
+            box-shadow: var(--shadow-modal);
+        }
+        .login-brand {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 14px;
+        }
+        .login-brand img {
+            width: 28px;
+            height: 28px;
+            border-radius: 6px;
+        }
+        .login-title {
+            font-size: 18px;
+            font-weight: 600;
+            margin: 0 0 6px;
+            color: var(--text-primary);
+        }
+        .login-sub {
+            font-size: 13px;
+            color: var(--text-secondary);
+            margin: 0 0 18px;
+            line-height: 1.5;
+        }
+        .login-err {
+            padding: 9px 11px;
+            margin-bottom: 14px;
+            border-radius: 6px;
+            border: 1px solid var(--danger-border);
+            background-color: var(--danger-dim);
+            color: var(--danger);
+            font-size: 12.5px;
+        }
+        .login-field {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            margin-bottom: 16px;
+        }
+        .login-field label {
+            font-size: 12px;
+            font-weight: 500;
+            color: var(--text-secondary);
+        }
+        .login-field input {
+            height: 36px;
+            padding: 0 10px;
+            border-radius: 6px;
+            border: 1px solid var(--border-strong);
+            background-color: var(--bg-input);
+            color: var(--text-primary);
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 12.5px;
+        }
+        .login-btn {
+            width: 100%;
+            height: 36px;
+            border-radius: 6px;
+            background-color: var(--accent);
+            color: #071018;
+            font-weight: 600;
+            font-size: 13px;
+            cursor: pointer;
+        }
+        .login-hint {
+            margin-top: 14px;
+            font-size: 11.5px;
+            color: var(--text-muted);
+            line-height: 1.5;
+        }
+        .login-hint code {
+            font-family: 'JetBrains Mono', monospace;
+            color: var(--text-secondary);
+        }
+    </style>
+</head>
+<body>
+    <main class="login-card">
+        <div class="login-brand">
+            <img src="/static/images/computefabric.png" alt="ComputeFabric">
+            <span class="brand-name">ComputeFabric</span>
+        </div>
+        <h1 class="login-title">Sign in to Notebook</h1>
+        <p class="login-sub">
+            Enter your Notebook Session Token (or open the full tokenized URL printed when ComputeFabric started).
+        </p>
+        {% if error %}
+        <div class="login-err" role="alert">{{ error }}</div>
+        {% endif %}
+        <form method="POST" action="/login">
+            <div class="login-field">
+                <label for="cf-login-token">Session Token</label>
+                <input id="cf-login-token" name="token" type="password" autocomplete="current-password" placeholder="Paste CF_NOTEBOOK_TOKEN" required autofocus>
+            </div>
+            <button type="submit" class="login-btn">Sign In</button>
+        </form>
+        <p class="login-hint">
+            Launching via <code>python -m computefabric_app start</code> signs Chrome in automatically.
+            For headless/Docker runs, check container logs or set <code>CF_NOTEBOOK_TOKEN</code> in <code>.env</code>.
+        </p>
+    </main>
+</body>
+</html>

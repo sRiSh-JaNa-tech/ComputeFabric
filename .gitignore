@@ -46,6 +46,9 @@ data/
 *.swp
 *.swo
 
+# Cloudflare Wrangler cache
+.wrangler/
+
 # OS
 .DS_Store
 Thumbs.db

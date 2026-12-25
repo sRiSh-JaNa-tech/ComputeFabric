@@ -1,0 +1,60 @@
+name: computefabric-head
+
+services:
+  comm_server:
+    build:
+      context: ./comm_server
+    image: computefabric-comm-server:latest
+    container_name: cf-comm-server
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      # Bind to loopback by default; set CF_HEAD_BIND_IP=0.0.0.0 in .env to expose on LAN
+      - "${CF_HEAD_BIND_IP:-127.0.0.1}:8000:8000"
+    environment:
+      PORT: "5380"
+      PUBLIC_PORT: "8000"
+      CF_COMM_HOST: "0.0.0.0"
+      CF_PUBLIC_HOST: "0.0.0.0"
+      CF_ALLOW_LAN: "${CF_ALLOW_LAN:-false}"
+      CF_ENABLE_CUSTOM_HOOKS: "${CF_ENABLE_CUSTOM_HOOKS:-false}"
+      NOTEBOOK_UPSTREAM_URL: "http://notebook:8000"
+      SQLITE_DB_PATH: "/app/data/computefabric.db"
+      CF_CLUSTER_TOKEN: "${CF_CLUSTER_TOKEN:?Set a strong CF_CLUSTER_TOKEN in .env (e.g. openssl rand -hex 32)}"
+      CF_CLUSTER_NAME: "${CF_CLUSTER_NAME:-ComputeFabric-LAN}"
+      ENABLE_LAN_DISCOVERY: "${ENABLE_LAN_DISCOVERY:-false}"
+    volumes:
+      - comm_data:/app/data
+
+  notebook:
+    build:
+      context: ./ComputeFabricNotebook
+    image: computefabric-notebook:latest
+    container_name: cf-notebook
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      PORT: "8000"
+      CF_NOTEBOOK_HOST: "0.0.0.0"
+      CF_ALLOW_LAN: "${CF_ALLOW_LAN:-false}"
+      COMM_SERVER_URL: "http://comm_server:5380"
+      COMM_SERVER_PUBLIC_PORT: "8000"
+      CF_CLUSTER_TOKEN: "${CF_CLUSTER_TOKEN:?Set a strong CF_CLUSTER_TOKEN in .env}"
+      CF_NOTEBOOK_TOKEN: "${CF_NOTEBOOK_TOKEN:-}"
+      CF_ALLOW_UNSAFE_PICKLE: "${CF_ALLOW_UNSAFE_PICKLE:-false}"
+      CF_WORKSPACE_DIR: "/workspace"
+      FLASK_DEBUG: "false"
+    volumes:
+      - notebook_workspace:/workspace
+    depends_on:
+      - comm_server
+
+volumes:
+  comm_data:
+  notebook_workspace:

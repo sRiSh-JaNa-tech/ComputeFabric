@@ -1,0 +1,54 @@
+name: ComputeFabric Security & Test CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  comm-server-build-and-audit:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: computefabric/comm_server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: computefabric/comm_server/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm audit --omit=dev --audit-level=high
+
+  python-test-suite:
+    runs-on: ubuntu-latest
+    needs: comm-server-build-and-audit
+    defaults:
+      run:
+        working-directory: computefabric
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build CommServer
+        working-directory: computefabric/comm_server
+        run: npm ci && npm run build
+      - name: Install Python dependencies
+        run: pip install -e .
+      - name: Check JS syntax
+        run: |
+          for f in ComputeFabricNotebook/static/js/*.js; do
+            node --check "$f"
+          done
+      - name: Run Python unit & integration tests
+        run: python -m unittest discover -s tests -v

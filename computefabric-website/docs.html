@@ -1,0 +1,902 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Documentation — ComputeFabric</title>
+    <meta name="description" content="Official ComputeFabric documentation: download and installation for Windows, macOS, Linux, and Docker; 5-minute tutorial; Python cf API reference; CLI reference; Cloud Lifecycle Hooks; and troubleshooting." />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#0d1117" />
+    <link rel="canonical" href="https://computefabric.pages.dev/docs" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article" />
+    <meta property="og:site_name" content="ComputeFabric" />
+    <meta property="og:title" content="ComputeFabric Documentation — Install, Python cf API &amp; Cloud Workers" />
+    <meta property="og:description" content="Complete user guide for ComputeFabric: installation on Windows/macOS/Linux/Docker, cf.map() &amp; cf.submit() API, cloud GPU workers, and troubleshooting." />
+    <meta property="og:url" content="https://computefabric.pages.dev/docs" />
+    <meta property="og:image" content="https://computefabric.pages.dev/assets/og-card.png" />
+
+    <!-- Twitter Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="ComputeFabric Documentation" />
+    <meta name="twitter:description" content="Install ComputeFabric, connect LAN and AWS cloud workers, and distribute Python workloads." />
+    <meta name="twitter:image" content="https://computefabric.pages.dev/assets/og-card.png" />
+
+    <!-- Structured Data -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {
+          "@type": "ListItem",
+          "position": 1,
+          "name": "ComputeFabric",
+          "item": "https://computefabric.pages.dev/"
+        },
+        {
+          "@type": "ListItem",
+          "position": 2,
+          "name": "Documentation",
+          "item": "https://computefabric.pages.dev/docs"
+        }
+      ]
+    }
+    </script>
+    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+    <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+    <!-- Top Header -->
+    <header class="site-header">
+        <div class="docs-container nav-inner">
+            <a href="/" class="brand">
+                <img src="/assets/computefabric.png" alt="ComputeFabric" />
+                <span>ComputeFabric</span>
+                <span class="version-pill">Docs v0.2</span>
+            </a>
+
+            <nav class="nav-links" id="site-nav-links" aria-label="Primary">
+                <a href="/#download">Download</a>
+                <a href="/#features">Features</a>
+                <a href="/#preview">Live Preview</a>
+                <a href="/docs" class="active">Documentation</a>
+            </nav>
+
+            <div class="nav-actions">
+                <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch theme" title="Switch theme">
+                    <svg class="icon-sm" id="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
+                        <circle cx="12" cy="12" r="4"/>
+                        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l1.41 1.41"/>
+                    </svg>
+                    <svg class="icon-sm" id="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+                    </svg>
+                </button>
+                <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-secondary">GitHub</a>
+                <button type="button" class="icon-btn mobile-menu-btn" id="mobile-menu-btn" aria-label="Menu">
+                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                        <line x1="4" y1="6" x2="20" y2="6"/>
+                        <line x1="4" y1="12" x2="20" y2="12"/>
+                        <line x1="4" y1="18" x2="20" y2="18"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+    </header>
+
+    <div class="docs-container docs-shell">
+        <!-- Left Sidebar Navigation -->
+        <aside class="docs-left" aria-label="Documentation Navigation">
+            <div class="docs-search-wrap">
+                <input type="search" id="docs-search-input" class="docs-search" placeholder="Filter topics… (press /)" aria-label="Filter documentation topics" />
+            </div>
+
+            <div class="docs-group">
+                <div class="docs-group-title">Getting Started</div>
+                <ul class="docs-nav-list">
+                    <li data-keywords="requirements python node docker browser"><a href="#prerequisites">Prerequisites</a></li>
+                    <li data-keywords="download setup exe installer zip git clone github"><a href="#download-source">Downloading ComputeFabric</a></li>
+                    <li data-keywords="windows macos linux native desktop app chrome shortcut"><a href="#install-native">Install: Desktop App (No Docker)</a></li>
+                    <li data-keywords="docker compose head container"><a href="#install-docker">Install: Docker Head</a></li>
+                    <li data-keywords="lan worker laptop join auto discovery"><a href="#connect-lan-workers">Connecting LAN Workers</a></li>
+                    <li data-keywords="cloud gpu ec2 vm pip systemd"><a href="#install-cloud-worker">Cloud &amp; GPU Workers</a></li>
+                </ul>
+            </div>
+
+            <div class="docs-group">
+                <div class="docs-group-title">User Guide</div>
+                <ul class="docs-nav-list">
+                    <li data-keywords="tutorial quickstart first notebook map submit parallel"><a href="#tutorial">5-Minute Tutorial</a></li>
+                    <li data-keywords="workbench files editor terminal debugger variables export"><a href="#workbench-guide">Workbench &amp; Editor Guide</a></li>
+                    <li data-keywords="hooks aws ec2 ip security group reconnect custom"><a href="#cloud-hooks">Cloud Lifecycle Hooks</a></li>
+                </ul>
+            </div>
+
+            <div class="docs-group">
+                <div class="docs-group-title">Reference</div>
+                <ul class="docs-nav-list">
+                    <li data-keywords="python api cf map submit gather cluster_info future"><a href="#python-api">Python cf API Reference</a></li>
+                    <li data-keywords="cli commands computefabric cf-cloud-worker flags"><a href="#cli-reference">CLI Reference</a></li>
+                    <li data-keywords="env environment variables token port gpu"><a href="#env-reference">Environment Variables</a></li>
+                    <li data-keywords="keyboard shortcuts hotkeys command mode"><a href="#shortcuts">Keyboard Shortcuts</a></li>
+                    <li data-keywords="errors fix wifi firewall port modulenotfounderror"><a href="#troubleshooting">Troubleshooting</a></li>
+                </ul>
+            </div>
+        </aside>
+
+        <!-- Main Documentation Column -->
+        <main class="docs-main">
+            <div class="docs-title-bar">
+                <div>
+                    <div class="docs-breadcrumb"><a href="/" class="text-link">Home</a> / Documentation</div>
+                    <h1>ComputeFabric Documentation</h1>
+                    <p class="docs-lead">
+                        Complete user guide, installation instructions, Python API, CLI flags, and troubleshooting reference.
+                    </p>
+                </div>
+            </div>
+
+            <!-- 1. Prerequisites -->
+            <section id="prerequisites">
+                <h2>1. Prerequisites</h2>
+                <p>
+                    ComputeFabric runs on Windows, macOS, and Linux. Choose either the <strong>Native Desktop App</strong>
+                    (Python + Node.js) or <strong>Docker Compose</strong> (Docker only).
+                </p>
+
+                <div class="table-scroll">
+                    <table class="docs-table">
+                        <thead>
+                            <tr>
+                                <th>Requirement</th>
+                                <th>Desktop App (No Docker)</th>
+                                <th>Docker Compose Mode</th>
+                                <th>Cloud / GPU Worker</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td><strong>Operating System</strong></td>
+                                <td>Windows 10/11, macOS 12+, Ubuntu/Linux</td>
+                                <td>Any OS with Docker Desktop / Engine</td>
+                                <td>Linux (Ubuntu 20.04+ recommended) or Windows</td>
+                            </tr>
+                            <tr>
+                                <td><strong>Python</strong></td>
+                                <td>Bundled in Windows Setup (<code>3.10+</code> for macOS/Linux)</td>
+                                <td>Not required on host</td>
+                                <td>Python 3.10 or newer</td>
+                            </tr>
+                            <tr>
+                                <td><strong>Node.js</strong></td>
+                                <td>Bundled in Windows Setup (<code>20+</code> for macOS/Linux)</td>
+                                <td>Not required on host</td>
+                                <td>Not required</td>
+                            </tr>
+                            <tr>
+                                <td><strong>Browser</strong></td>
+                                <td>Google Chrome, Edge, or any modern browser</td>
+                                <td>Any modern browser</td>
+                                <td>Not required (headless)</td>
+                            </tr>
+                            <tr>
+                                <td><strong>GPU (Optional)</strong></td>
+                                <td>CUDA optional on local kernel</td>
+                                <td>NVIDIA Container Toolkit for GPU workers</td>
+                                <td>NVIDIA drivers + <code>[gpu]</code> extra</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <div class="admonition note">
+                    <div class="admonition-title">Terminology</div>
+                    <p>
+                        <strong>Head Computer</strong> is the primary laptop or server running the ComputeFabric Notebook UI and job coordinator.
+                        <strong>Worker Nodes</strong> are additional laptops, workstations, or cloud VMs that execute distributed Python tasks sent by the Head.
+                    </p>
+                </div>
+            </section>
+
+            <!-- 2. Downloading ComputeFabric -->
+            <section id="download-source">
+                <h2>2. Downloading ComputeFabric</h2>
+                <p>For Windows laptops, download the single-file Setup installer—no Python, Node.js, Git, or ZIP extraction needed. On macOS, Linux, or when developing from source, clone the repository with Git.</p>
+
+                <h3>Option A: Windows Single-File Setup (Recommended for Windows)</h3>
+                <ol>
+                    <li>Download the self-contained installer: <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-win-x64.exe" class="text-link">ComputeFabric-Setup-win-x64.exe</a>.</li>
+                    <li>Double-click the downloaded <code>.exe</code> and follow the wizard (installs per-user with no admin UAC prompt required).</li>
+                    <li>Click <strong>Finish</strong> to launch ComputeFabric Notebook immediately, or use the new <strong>ComputeFabric Notebook</strong> Desktop / Start Menu icon anytime.</li>
+                </ol>
+                <div class="admonition tip">
+                    <div class="admonition-title">Zero Prerequisites &amp; Built-In pip</div>
+                    <p>
+                        The Windows Setup bundles a standalone Python 3.11 runtime and Node.js 22 LTS. You can install additional packages
+                        such as <code>pandas</code>, <code>scikit-learn</code>, or <code>torch</code> directly inside any notebook cell using <code>%pip install ...</code>,
+                        and uninstall cleanly anytime from Windows Settings &rarr; Apps.
+                    </p>
+                </div>
+
+                <h3>Option B: Clone with Git (macOS, Linux, Docker &amp; Developers)</h3>
+                <div class="code-block">
+                    <div class="code-block-header">
+                        <span>Terminal / PowerShell</span>
+                        <button type="button" class="copy-btn" data-copy-target="cmd-clone">Copy</button>
+                    </div>
+                    <pre><code id="cmd-clone">git clone https://github.com/sRiSh-JaNa-tech/ComputeFabric.git
+cd ComputeFabric/computefabric</code></pre>
+                </div>
+
+                <h3>Option C: Source ZIP Archive</h3>
+                <p>
+                    Prefer a raw source archive without Git? Download <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/archive/refs/heads/main.zip" class="text-link">ComputeFabric-main.zip</a>,
+                    extract it, and open a terminal inside <code>ComputeFabric-main/computefabric</code>.
+                </p>
+            </section>
+
+            <!-- 3. Install Native Desktop App -->
+            <section id="install-native">
+                <h2>3. Install: Local Desktop App (No Docker)</h2>
+                <p>
+                    The desktop launcher starts ComputeFabric on your machine in the background, avoids conflicts with common developer ports, and opens the notebook automatically in Google Chrome.
+                </p>
+
+                <div class="os-tabs" data-tab-group>
+                    <div class="os-tab-bar" role="tablist">
+                        <button type="button" class="os-tab-btn active" role="tab" aria-selected="true" data-tab-btn="native-win">Windows (PowerShell)</button>
+                        <button type="button" class="os-tab-btn" role="tab" aria-selected="false" data-tab-btn="native-unix">macOS &amp; Linux</button>
+                    </div>
+                    <div class="os-tab-panel active" data-tab-panel="native-win">
+                        <p style="margin-bottom:0.75rem;">
+                            <strong>Fastest path:</strong> Download and run <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-win-x64.exe" class="text-link">ComputeFabric-Setup-win-x64.exe</a>.
+                            If you prefer installing from source in PowerShell instead:
+                        </p>
+                        <div class="code-block">
+                            <div class="code-block-header">
+                                <span>PowerShell (from source, inside computefabric\)</span>
+                                <button type="button" class="copy-btn" data-copy-target="cmd-native-win">Copy</button>
+                            </div>
+                            <pre><code id="cmd-native-win"># 1. Install Python dependencies and CLI commands
+pip install -e .
+
+# 2. Build the coordinator and create a Desktop &amp; Start Menu shortcut
+.\scripts\setup_desktop_app.ps1
+
+# 3. Launch ComputeFabric in Chrome (or double-click the Desktop icon)
+python -m computefabric_app start</code></pre>
+                        </div>
+                    </div>
+                    <div class="os-tab-panel" data-tab-panel="native-unix">
+                        <div class="code-block">
+                            <div class="code-block-header">
+                                <span>Bash / Zsh (inside computefabric/)</span>
+                                <button type="button" class="copy-btn" data-copy-target="cmd-native-unix">Copy</button>
+                            </div>
+                            <pre><code id="cmd-native-unix"># 1. Build the coordinator once
+(cd comm_server &amp;&amp; npm install &amp;&amp; npm run build)
+
+# 2. Install Python dependencies and CLI commands
+pip install -e .
+
+# 3. Launch ComputeFabric in your browser
+python -m computefabric_app start
+
+# Optional: install a desktop launcher (.desktop on Linux / .command on macOS)
+python -m computefabric_app install-icon</code></pre>
+                        </div>
+                    </div>
+                </div>
+
+                <h3>Verify Your Installation</h3>
+                <div class="code-block">
+                    <div class="code-block-header">
+                        <span>Verify Status</span>
+                        <button type="button" class="copy-btn" data-copy-target="cmd-verify-status">Copy</button>
+                    </div>
+                    <pre><code id="cmd-verify-status">python -m computefabric_app status</code></pre>
+                </div>
+                <p>Expected output when running:</p>
+                <div class="code-block">
+                    <div class="code-block-header"><span>Expected JSON Output</span></div>
+                    <pre><code>{
+  "running": true,
+  "url": "http://127.0.0.1:18780",
+  "publicPort": 18780,
+  "workspaceDir": "C:\\Users\\&lt;you&gt;\\ComputeFabric"
+}</code></pre>
+                </div>
+
+                <div class="admonition tip">
+                    <div class="admonition-title">Stopping the Desktop App</div>
+                    <p>
+                        Stop the background server at any time using <strong>File &rarr; Shut Down Server</strong> in the notebook menu,
+                        or run <code>python -m computefabric_app stop</code> in your terminal.
+                    </p>
+                </div>
+            </section>
+
+            <!-- 4. Install Docker Head -->
+            <section id="install-docker">
+                <h2>4. Install: Docker Compose (Head Computer)</h2>
+                <p>
+                    If you prefer containers—or want a dedicated always-on Head server on your network—start the Head stack with Docker Compose.
+                </p>
+
+                <div class="code-block">
+                    <div class="code-block-header">
+                        <span>Terminal / PowerShell (inside computefabric/)</span>
+                        <button type="button" class="copy-btn" data-copy-target="cmd-docker-head">Copy</button>
+                    </div>
+                    <pre><code id="cmd-docker-head"># 1. Create your local environment config
+cp .env.example .env
+
+# 2. (Recommended) Edit .env and set a strong CF_CLUSTER_TOKEN
+
+# 3. Build and start the Head stack on port 8000
+docker compose -f docker-compose.head.yml up --build -d</code></pre>
+                </div>
+
+                <p>
+                    Open <code>http://localhost:8000</code> in your browser, or <code>http://&lt;HEAD_LAN_IP&gt;:8000</code> from any computer on the same network.
+                    To find your Head computer's LAN IP:
+                </p>
+                <ul>
+                    <li><strong>Windows:</strong> run <code>ipconfig</code> and check the IPv4 address under your active Wi-Fi or Ethernet adapter.</li>
+                    <li><strong>macOS:</strong> run <code>ipconfig getifaddr en0</code>.</li>
+                    <li><strong>Linux:</strong> run <code>hostname -I</code>.</li>
+                </ul>
+            </section>
+
+            <!-- 5. Connecting LAN Workers -->
+            <section id="connect-lan-workers">
+                <h2>5. Connecting LAN Worker Laptops</h2>
+                <p>
+                    Any additional laptop or desktop on the same network can contribute CPU, RAM, and GPU capacity.
+                    LAN workers make outbound connections only—you do <strong>not</strong> need router port forwarding or inbound firewall rules on worker laptops.
+                </p>
+
+                <h3>Method A: Docker Worker Container</h3>
+                <div class="os-tabs" data-tab-group>
+                    <div class="os-tab-bar" role="tablist">
+                        <button type="button" class="os-tab-btn active" role="tab" aria-selected="true" data-tab-btn="lan-win">Windows PowerShell</button>
+                        <button type="button" class="os-tab-btn" role="tab" aria-selected="false" data-tab-btn="lan-unix">macOS &amp; Linux</button>
+                    </div>
+                    <div class="os-tab-panel active" data-tab-panel="lan-win">
+                        <div class="code-block">
+                            <div class="code-block-header">
+                                <span>PowerShell (on worker laptop inside computefabric\)</span>
+                                <button type="button" class="copy-btn" data-copy-target="cmd-lan-win">Copy</button>
+                            </div>
+                            <pre><code id="cmd-lan-win"># Use "auto" for automatic discovery, or explicit ws://&lt;HEAD_IP&gt;:18780 (or :8000 for Docker Head)
+$env:COMM_SERVER_URL = "auto"
+$env:CF_CLUSTER_TOKEN = "&lt;YOUR_CLUSTER_TOKEN&gt;"
+$env:CF_NODE_NAME = "alice-laptop"
+$env:WORKER_CPUS = "4.0"
+$env:WORKER_MEMORY = "4G"
+
+docker compose -f docker-compose.worker.yml up --build -d</code></pre>
+                        </div>
+                    </div>
+                    <div class="os-tab-panel" data-tab-panel="lan-unix">
+                        <div class="code-block">
+                            <div class="code-block-header">
+                                <span>Bash / Zsh (on worker laptop inside computefabric/)</span>
+                                <button type="button" class="copy-btn" data-copy-target="cmd-lan-unix">Copy</button>
+                            </div>
+                            <pre><code id="cmd-lan-unix">COMM_SERVER_URL="auto" \
+CF_CLUSTER_TOKEN="&lt;YOUR_CLUSTER_TOKEN&gt;" \
+CF_NODE_NAME="alice-laptop" \
+WORKER_CPUS="4.0" \
+WORKER_MEMORY="4G" \
+docker compose -f docker-compose.worker.yml up --build -d</code></pre>
+                        </div>
+                    </div>
+                </div>
+
+                <h3>Method B: Native Python Worker (No Docker)</h3>
+                <div class="code-block">
+                    <div class="code-block-header">
+                        <span>Any OS with Python 3.10+</span>
+                        <button type="button" class="copy-btn" data-copy-target="cmd-lan-native">Copy</button>
+                    </div>
+                    <pre><code id="cmd-lan-native">pip install -e ./computefabric
+cf-cloud-worker run --mode client --head-url auto --token "&lt;YOUR_CLUSTER_TOKEN&gt;" --name "alice-laptop"</code></pre>
+                </div>
+
+                <div class="admonition tip">
+                    <div class="admonition-title">Adding a Local NVIDIA GPU Workstation on LAN</div>
+                    <p>
+                        Append the GPU override file to expose NVIDIA GPUs to the worker container:
+                        <code>docker compose -f docker-compose.worker.yml -f docker-compose.gpu.yml up -d</code>
+                    </p>
+                </div>
+            </section>
+
+            <!-- 6. Cloud & GPU Workers -->
+            <section id="install-cloud-worker">
+                <h2>6. Cloud &amp; GPU Workers (AWS EC2, GCP, Azure, Bare Metal)</h2>
+                <p>
+                    Remote cloud VMs run in <strong>server mode</strong> (listening on port <code>8765</code> by default) so your Head computer can connect outbound to them whenever you open ComputeFabric.
+                </p>
+
+                <h3>Step 1: Install the Worker Package on the Cloud VM</h3>
+                <div class="code-block">
+                    <div class="code-block-header">
+                        <span>SSH into your Cloud VM</span>
+                        <button type="button" class="copy-btn" data-copy-target="cmd-cloud-install">Copy</button>
+                    </div>
+                    <pre><code id="cmd-cloud-install">git clone https://github.com/sRiSh-JaNa-tech/ComputeFabric.git
+
+# Choose the extras you need: base, [ml], [gpu], or [ml,gpu]
+pip install "./ComputeFabric/computefabric[ml,gpu]"
+
+# Verify CPU, RAM, NVIDIA GPUs, and Python packages
+cf-cloud-worker doctor</code></pre>
+                </div>
+
+                <h3>Step 2: Start the Supervised Worker (or Install as a Linux Service)</h3>
+                <div class="code-block">
+                    <div class="code-block-header">
+                        <span>Run Foreground or Install systemd Service</span>
+                        <button type="button" class="copy-btn" data-copy-target="cmd-cloud-run">Copy</button>
+                    </div>
+                    <pre><code id="cmd-cloud-run"># Run immediately with automatic crash-recovery watchdog
+cf-cloud-worker run \
+  --mode server \
+  --listen-port 8765 \
+  --token "your-cluster-token" \
+  --name "aws-gpu-01" \
+  --gpu-per-task
+
+# OR install as a permanent Linux systemd service that survives VM reboots
+sudo cf-cloud-worker systemd \
+  --mode server \
+  --listen-port 8765 \
+  --token "your-cluster-token" \
+  --name "aws-gpu-01" \
+  --install
+sudo systemctl daemon-reload
+sudo systemctl enable --now computefabric-worker</code></pre>
+                </div>
+
+                <h3>Step 3: Connect the Cloud VM in ComputeFabric Notebook</h3>
+                <ol>
+                    <li>Open TCP port <code>8765</code> in your cloud firewall / Security Group for your Head computer's IP.</li>
+                    <li>In ComputeFabric Notebook, click the <strong>Cluster</strong> button in the top-right header.</li>
+                    <li>Click <strong>Add Cloud Server</strong>, enter <code>ws://&lt;CLOUD_PUBLIC_IP&gt;:8765</code>, a friendly label, and the matching cluster token.</li>
+                    <li>(Recommended) Click <strong>Hooks</strong> on the saved cloud node to enable automatic IP &amp; firewall recovery after VM stop/start cycles. See <a href="#cloud-hooks" class="text-link">Cloud Lifecycle Hooks</a>.</li>
+                </ol>
+
+                <h3>Multi-GPU Servers</h3>
+                <p>On machines with multiple NVIDIA GPUs, launch one isolated supervised worker per GPU automatically:</p>
+                <div class="code-block">
+                    <div class="code-block-header">
+                        <span>Multi-GPU Node</span>
+                        <button type="button" class="copy-btn" data-copy-target="cmd-multigpu">Copy</button>
+                    </div>
+                    <pre><code id="cmd-multigpu">cf-cloud-worker cluster-up --gpus all --mode server --listen-port 8765 --token "your-cluster-token" --name "dgx-box"</code></pre>
+                </div>
+            </section>
+
+            <!-- 7. 5-Minute Tutorial -->
+            <section id="tutorial">
+                <h2>7. 5-Minute Tutorial: Your First Distributed Notebook</h2>
+                <p>Follow these five steps after opening ComputeFabric in your browser.</p>
+
+                <h3>Step 1: Verify Your Connected Cluster</h3>
+                <p>Create a new code cell, leave the target set to <code>Local Kernel</code>, and press <kbd class="kbd-key">Shift+Enter</kbd>:</p>
+                <div class="code-block">
+                    <div class="code-block-header">
+                        <span>Cell 1 — Python</span>
+                        <button type="button" class="copy-btn" data-copy-target="tut-1">Copy</button>
+                    </div>
+                    <pre><code id="tut-1">workers = cf.cluster_info()
+print(f"Connected workers: {len(workers)}")
+for w in workers:
+    print(f" - {w['nodeName']} ({w['cores']} cores, {w['ramFreeGB']} GB free, {w['gpuCount']} GPUs)")</code></pre>
+                </div>
+
+                <h3>Step 2: Run a Function Across All Workers with <code>cf.map()</code></h3>
+                <p>Any pure Python function can be distributed over a list of inputs. If no workers are connected, <code>cf.map()</code> automatically falls back to local execution.</p>
+                <div class="code-block">
+                    <div class="code-block-header">
+                        <span>Cell 2 — Python</span>
+                        <button type="button" class="copy-btn" data-copy-target="tut-2">Copy</button>
+                    </div>
+                    <pre><code id="tut-2">def compute_chunk(n):
+    import socket, time
+    time.sleep(0.3)
+    return {"host": socket.gethostname(), "n": n, "square": n * n}
+
+results = cf.map(compute_chunk, range(12))
+results[:4]</code></pre>
+                </div>
+
+                <h3>Step 3: Run Heterogeneous Jobs Concurrently with <code>cf.submit()</code></h3>
+                <div class="code-block">
+                    <div class="code-block-header">
+                        <span>Cell 3 — Python</span>
+                        <button type="button" class="copy-btn" data-copy-target="tut-3">Copy</button>
+                    </div>
+                    <pre><code id="tut-3">def run_experiment(name, iterations):
+    import socket
+    total = sum(i * i for i in range(iterations))
+    return {"experiment": name, "worker": socket.gethostname(), "checksum": total}
+
+futures = [
+    cf.submit(run_experiment, "baseline", 500_000),
+    cf.submit(run_experiment, "tuned_v1", 750_000),
+    cf.submit(run_experiment, "tuned_v2", 1_000_000),
+]
+
+# Wait for all jobs to complete in submission order
+outcomes = cf.gather(futures)
+for o in outcomes:
+    print(o)</code></pre>
+                </div>
+
+                <h3>Step 4: Distribute Multiple Cells in Parallel</h3>
+                <ol>
+                    <li>Create two or more independent code cells.</li>
+                    <li>Select them using their left gutter checkboxes (or hold <kbd class="kbd-key">Shift</kbd> and click a range).</li>
+                    <li>Click <strong>Distribute Parallel</strong> in the top toolbar to run all selected cells simultaneously across your workers.</li>
+                </ol>
+
+                <h3>Step 5: Save, Checkpoint &amp; Export</h3>
+                <ul>
+                    <li>Press <kbd class="kbd-key">Ctrl+S</kbd> to save back to your active workspace file (or download <code>.ipynb</code> if untitled).</li>
+                    <li>Open the <strong>Checkpoints</strong> sidebar panel to snapshot and restore earlier versions of your notebook.</li>
+                    <li>Use <strong>File &rarr; Export</strong> to generate standalone HTML, Markdown, LaTeX, Reveal Slides, or print-ready PDFs.</li>
+                </ul>
+            </section>
+
+            <!-- 8. Workbench & Editor Guide -->
+            <section id="workbench-guide">
+                <h2>8. Workbench &amp; Editor Guide</h2>
+                <ul>
+                    <li><strong>Offline-First Experience:</strong> All editor, syntax highlighting, Markdown, and LaTeX math libraries are bundled locally so the notebook loads instantly with no internet connection.</li>
+                    <li><strong>Workspace Files &amp; Drag-and-Drop:</strong> Open the Files sidebar to browse, create, rename, move, or delete files. Drag files from your OS onto the Files panel to upload them, or drop a <code>.ipynb</code> / <code>.py</code> file onto the notebook canvas to open it immediately.</li>
+                    <li><strong>Syntax-Highlighted File Editor:</strong> Open <code>.py</code>, <code>.json</code>, <code>.yaml</code>, <code>.md</code>, <code>.js</code>, <code>.css</code>, or <code>.sh</code> workspace files in their own tab with full CodeMirror editing, line numbers, dirty indicators, and <kbd class="kbd-key">Ctrl+S</kbd> saving.</li>
+                    <li><strong>Quick Open &amp; Command Palette:</strong> Press <kbd class="kbd-key">Ctrl+P</kbd> to fuzzy-search and open any file in your workspace, or <kbd class="kbd-key">Ctrl+Shift+P</kbd> to execute any notebook command.</li>
+                    <li><strong>Searchable Variable Inspector:</strong> Open the Variables sidebar, filter by name or type, and click any DataFrame, Series, NumPy array, dict, or list to inspect it in the side-by-side Split Pane.</li>
+                    <li><strong>Interactive Breakpoint Debugger:</strong> Click the line-number gutter inside any code cell to set red breakpoints, then click <strong>Debug</strong> in the Variables panel to step over, step into, step out, and inspect frame locals.</li>
+                    <li><strong>Clickable Tracebacks &amp; 1-Click Package Fix:</strong> Click any <code>line N</code> link inside a Python error traceback to jump directly to that line in the cell. On a <code>ModuleNotFoundError</code>, use the inline action bar to install the missing package in the local terminal or across every cluster worker via the Patch Manager.</li>
+                    <li><strong>Integrated Terminal:</strong> Press <kbd class="kbd-key">Ctrl+`</kbd> to open a resizable terminal drawer with persistent working directory, cross-platform file commands, command history, and Tab completion.</li>
+                </ul>
+            </section>
+
+            <!-- 9. Cloud Lifecycle Hooks -->
+            <section id="cloud-hooks">
+                <h2>9. Cloud Lifecycle Hooks (Zero-Account Auto-Reconnect)</h2>
+                <p>
+                    Cloud VMs frequently receive a new public IPv4 address after stop/start cycles, and home/office networks change outbound IPs over time.
+                    ComputeFabric's free, zero-account Lifecycle Hooks run locally on your Head computer before reconnecting to keep cloud nodes reachable automatically.
+                </p>
+
+                <h3>Built-in AWS EC2 Hook</h3>
+                <p>Requires the free AWS CLI (<code>aws</code>) configured locally on your Head computer. In the Notebook UI, open <strong>Cluster &rarr; Hooks</strong> on a saved cloud node and fill in:</p>
+                <div class="table-scroll">
+                    <table class="docs-table">
+                        <thead>
+                            <tr><th>Field</th><th>Format / Example</th><th>What It Does</th></tr>
+                        </thead>
+                        <tbody>
+                            <tr><td><code>provider</code></td><td><code>aws-ec2</code></td><td>Enables the built-in AWS EC2 IP resolver and optional firewall updater.</td></tr>
+                            <tr><td><code>instanceId</code></td><td><code>i-0123456789abcdef0</code></td><td>Queries AWS for the instance's latest public IP and updates the stored WebSocket URL.</td></tr>
+                            <tr><td><code>region</code></td><td><code>us-east-1</code></td><td>AWS region hosting the EC2 instance (optional if set in default AWS profile).</td></tr>
+                            <tr><td><code>securityGroupId</code></td><td><code>sg-0123456789abcdef0</code></td><td>Optional. Automatically authorizes your Head computer's current public IP for the worker port.</td></tr>
+                            <tr><td><code>wsPort</code></td><td><code>8765</code></td><td>Worker WebSocket port on the EC2 instance.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <h3>Custom Provider Hooks (GCP, Azure, Hetzner, SSH Tunnels)</h3>
+                <p>Select <strong>Custom</strong> in the Hooks modal to run any local shell command:</p>
+                <ul>
+                    <li><strong>Resolve Command (<code>resolveCmd</code>):</strong> Print either a full WebSocket URL (<code>ws://1.2.3.4:8765</code>) or a bare IP/hostname to stdout. ComputeFabric updates the node's address before dialing.</li>
+                    <li><strong>Pre-Connect Command (<code>preConnectCmd</code>):</strong> Optional shell command run immediately before connecting (for example, updating a firewall rule or starting a local tunnel).</li>
+                </ul>
+
+                <div class="code-block">
+                    <div class="code-block-header">
+                        <span>Example Custom Resolve Command (GCP Compute Engine)</span>
+                        <button type="button" class="copy-btn" data-copy-target="cmd-gcp-hook">Copy</button>
+                    </div>
+                    <pre><code id="cmd-gcp-hook">gcloud compute instances describe cf-gpu-1 --zone=us-central1-a --format="get(networkInterfaces[0].accessConfigs[0].natIP)"</code></pre>
+                </div>
+
+                <h3>Worker-Side Lifecycle Hooks</h3>
+                <p>Workers can also run custom shell hooks on boot or disconnect via CLI flags or environment variables:</p>
+                <div class="code-block">
+                    <div class="code-block-header">
+                        <span>Worker Boot &amp; Disconnect Hooks</span>
+                        <button type="button" class="copy-btn" data-copy-target="cmd-worker-hooks">Copy</button>
+                    </div>
+                    <pre><code id="cmd-worker-hooks">cf-cloud-worker run \
+  --mode server \
+  --token "your-cluster-token" \
+  --on-start "echo Worker booted at $(date) >> ~/cf-worker.log" \
+  --on-disconnect "echo Head disconnected at $(date) >> ~/cf-worker.log"</code></pre>
+                </div>
+            </section>
+
+            <!-- 10. Python cf API Reference -->
+            <section id="python-api">
+                <h2>10. Python <code>cf</code> API Reference</h2>
+                <p>The <code>cf</code> object is pre-loaded in every notebook kernel session—no import statement is required.</p>
+
+                <h3><code>cf.cluster_info() -&gt; list[dict]</code></h3>
+                <p>Returns live hardware and scheduling metadata for every connected worker.</p>
+                <div class="table-scroll">
+                    <table class="docs-table">
+                        <thead>
+                            <tr><th>Return Key</th><th>Type</th><th>Description</th></tr>
+                        </thead>
+                        <tbody>
+                            <tr><td><code>nodeId</code> / <code>nodeName</code></td><td><code>str</code></td><td>Unique worker identifier and display name.</td></tr>
+                            <tr><td><code>origin</code></td><td><code>str</code></td><td><code>"lan"</code> or <code>"cloud"</code>.</td></tr>
+                            <tr><td><code>status</code></td><td><code>str</code></td><td><code>"idle"</code> or <code>"busy"</code>.</td></tr>
+                            <tr><td><code>activeTasks</code> / <code>maxConcurrent</code></td><td><code>int</code></td><td>Current running tasks vs. configured concurrency limit.</td></tr>
+                            <tr><td><code>cores</code> / <code>cpuLoadPercent</code></td><td><code>int</code> / <code>float</code></td><td>Physical CPU cores and live CPU utilization.</td></tr>
+                            <tr><td><code>ramFreeGB</code> / <code>ramTotalGB</code></td><td><code>float</code></td><td>Available and total RAM in gigabytes.</td></tr>
+                            <tr><td><code>gpuCount</code> / <code>gpus</code></td><td><code>int</code> / <code>list</code></td><td>Detected NVIDIA GPUs with free and total VRAM.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <h3><code>cf.map(fn, items, chunk_size=None, timeout=300, fallback_local=True, require_gpu=False) -&gt; list</code></h3>
+                <p>Applies <code>fn(item)</code> to every element of <code>items</code> in parallel across connected workers and returns results in original input order.</p>
+                <div class="table-scroll">
+                    <table class="docs-table">
+                        <thead>
+                            <tr><th>Parameter</th><th>Default</th><th>Description</th></tr>
+                        </thead>
+                        <tbody>
+                            <tr><td><code>fn</code></td><td>Required</td><td>Python callable accepting one argument. Put imports inside <code>fn</code> for best portability.</td></tr>
+                            <tr><td><code>items</code></td><td>Required</td><td>Any iterable of inputs.</td></tr>
+                            <tr><td><code>chunk_size</code></td><td><code>None</code></td><td>Items per batch task. Automatically tuned to <code>2 × total_slots</code> when <code>None</code>.</td></tr>
+                            <tr><td><code>timeout</code></td><td><code>300</code></td><td>Per-task timeout in seconds.</td></tr>
+                            <tr><td><code>fallback_local</code></td><td><code>True</code></td><td>If no workers are connected (and <code>require_gpu=False</code>), runs locally instead of raising.</td></tr>
+                            <tr><td><code>require_gpu</code></td><td><code>False</code></td><td>Restricts scheduling strictly to workers with at least one GPU.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <h3><code>cf.submit(fn, *args, target="auto", timeout=300, require_gpu=False, **kwargs) -&gt; RemoteFuture</code></h3>
+                <p>Asynchronously submits a single function call to a worker and returns a <code>RemoteFuture</code> immediately.</p>
+                <ul>
+                    <li><code>target="auto"</code> picks the worker with the highest available headroom; pass a specific <code>nodeId</code> to pin execution.</li>
+                    <li><code>future.result(timeout=None)</code> blocks until the task finishes and returns its Python return value (or raises <code>RuntimeError</code> on remote error).</li>
+                    <li><code>future.done() -&gt; bool</code> checks whether the task has completed without blocking.</li>
+                </ul>
+
+                <h3><code>cf.gather(futures, timeout=None) -&gt; list</code></h3>
+                <p>Blocks until every <code>RemoteFuture</code> in <code>futures</code> completes and returns their results in submission order.</p>
+
+                <div class="admonition warning">
+                    <div class="admonition-title">Writing Portable Remote Functions</div>
+                    <p>
+                        Always place third-party imports (like <code>import numpy as np</code> or <code>import sklearn</code>) <strong>inside</strong> the function passed to <code>cf.map()</code> or <code>cf.submit()</code>,
+                        and avoid capturing huge unserializable objects (like open file handles or database sockets) in closures.
+                    </p>
+                </div>
+            </section>
+
+            <!-- 11. CLI Reference -->
+            <section id="cli-reference">
+                <h2>11. CLI Reference</h2>
+
+                <h3><code>computefabric</code> (Desktop Application Launcher)</h3>
+                <p>Available as <code>computefabric</code> or <code>python -m computefabric_app</code> after <code>pip install -e .</code>.</p>
+                <div class="table-scroll">
+                    <table class="docs-table">
+                        <thead>
+                            <tr><th>Command</th><th>Flags</th><th>Description</th></tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td><code>computefabric start</code></td>
+                                <td><code>--port</code>, <code>--workspace</code>, <code>--app-window</code>, <code>--no-browser</code>, <code>--foreground</code></td>
+                                <td>Starts ComputeFabric (or reuses an existing running instance) and opens Chrome.</td>
+                            </tr>
+                            <tr>
+                                <td><code>computefabric status</code></td>
+                                <td>—</td>
+                                <td>Prints JSON status including active URL, port, and workspace directory.</td>
+                            </tr>
+                            <tr>
+                                <td><code>computefabric stop</code></td>
+                                <td>—</td>
+                                <td>Gracefully shuts down running ComputeFabric background processes.</td>
+                            </tr>
+                            <tr>
+                                <td><code>computefabric install-icon</code></td>
+                                <td><code>--app-window</code></td>
+                                <td>Creates Desktop and Start Menu shortcuts (Windows, Linux, macOS).</td>
+                            </tr>
+                            <tr>
+                                <td><code>computefabric uninstall-icon</code></td>
+                                <td>—</td>
+                                <td>Removes installed Desktop and Start Menu shortcuts.</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <h3><code>cf-cloud-worker</code> (Standalone &amp; Cloud Worker CLI)</h3>
+                <div class="table-scroll">
+                    <table class="docs-table">
+                        <thead>
+                            <tr><th>Command</th><th>Key Flags</th><th>Description</th></tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td><code>cf-cloud-worker run</code></td>
+                                <td><code>--mode {server,client}</code>, <code>--listen-port 8765</code>, <code>--head-url</code>, <code>--token</code>, <code>--name</code>, <code>--max-concurrent</code>, <code>--gpu-per-task</code>, <code>--on-start</code>, <code>--on-disconnect</code>, <code>--no-supervisor</code></td>
+                                <td>Runs a supervised worker with automatic crash recovery.</td>
+                            </tr>
+                            <tr>
+                                <td><code>cf-cloud-worker cluster-up</code></td>
+                                <td><code>--gpus {all,N}</code> + common flags</td>
+                                <td>Launches one isolated supervised worker per NVIDIA GPU on multi-GPU servers.</td>
+                            </tr>
+                            <tr>
+                                <td><code>cf-cloud-worker doctor</code></td>
+                                <td>—</td>
+                                <td>Diagnostic check printing Python version, CPU cores, free RAM, GPUs, and required packages.</td>
+                            </tr>
+                            <tr>
+                                <td><code>cf-cloud-worker systemd</code></td>
+                                <td><code>--install</code> + common flags</td>
+                                <td>Prints or writes <code>/etc/systemd/system/computefabric-worker.service</code> for boot persistence.</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <!-- 12. Environment Variables -->
+            <section id="env-reference">
+                <h2>12. Environment Variables Reference</h2>
+                <div class="table-scroll">
+                    <table class="docs-table">
+                        <thead>
+                            <tr><th>Variable</th><th>Applies To</th><th>Default</th><th>Description</th></tr>
+                        </thead>
+                        <tbody>
+                            <tr><td><code>CF_CLUSTER_TOKEN</code></td><td>Head &amp; Worker</td><td>Required (no default)</td><td>Shared cluster secret required for worker discovery and authentication. Generate with <code>openssl rand -hex 32</code>.</td></tr>
+                            <tr><td><code>CF_CLUSTER_NAME</code></td><td>Head</td><td><code>ComputeFabric-LAN</code></td><td>Display name for your cluster.</td></tr>
+                            <tr><td><code>CF_WORKSPACE_DIR</code></td><td>Head</td><td><code>~/ComputeFabric</code></td><td>Default folder shown in the Workspace Files sidebar.</td></tr>
+                            <tr><td><code>COMM_SERVER_URL</code></td><td>Worker</td><td><code>auto</code></td><td><code>auto</code> for LAN discovery, or explicit <code>ws://&lt;HEAD_IP&gt;:&lt;PORT&gt;</code>.</td></tr>
+                            <tr><td><code>CF_NODE_NAME</code></td><td>Worker</td><td>Hostname</td><td>Friendly worker name displayed in the Cluster modal and cell target dropdown.</td></tr>
+                            <tr><td><code>CF_AGENT_MODE</code></td><td>Worker</td><td><code>client</code></td><td><code>client</code> (LAN worker connects to Head) or <code>server</code> (Head connects to Cloud VM).</td></tr>
+                            <tr><td><code>CF_LISTEN_PORT</code></td><td>Cloud Worker</td><td><code>8765</code></td><td>TCP port listened on by server-mode cloud workers.</td></tr>
+                            <tr><td><code>CF_MAX_CONCURRENT_TASKS</code></td><td>Worker</td><td><code>2</code></td><td>Maximum parallel tasks a single worker accepts simultaneously.</td></tr>
+                            <tr><td><code>CF_GPU_PER_TASK</code></td><td>GPU Worker</td><td><code>0</code></td><td>Set to <code>1</code> to pin one GPU per concurrent task.</td></tr>
+                            <tr><td><code>CF_DISCOVERY_SUBNET</code></td><td>LAN Worker</td><td>Auto</td><td>Optional CIDR (e.g. <code>192.168.1.0/24</code>) when Wi-Fi blocks UDP broadcasts.</td></tr>
+                            <tr><td><code>CF_HEAD_CANDIDATES</code></td><td>LAN Worker</td><td>Empty</td><td>Comma-separated candidate Head IPs for direct discovery checks.</td></tr>
+                            <tr><td><code>WORKER_CPUS</code> / <code>WORKER_MEMORY</code></td><td>Docker Worker</td><td><code>4.0</code> / <code>4G</code></td><td>Docker Compose CPU and memory limits for worker containers.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <!-- 13. Keyboard Shortcuts -->
+            <section id="shortcuts">
+                <h2>13. Keyboard Shortcuts</h2>
+                <p>Press <kbd class="kbd-key">Esc</kbd> to switch to <strong>Command Mode</strong> and <kbd class="kbd-key">Enter</kbd> to enter <strong>Edit Mode</strong> inside a cell.</p>
+
+                <div class="table-scroll">
+                    <table class="docs-table">
+                        <thead>
+                            <tr><th>Shortcut</th><th>Mode</th><th>Action</th></tr>
+                        </thead>
+                        <tbody>
+                            <tr><td><kbd class="kbd-key">Shift</kbd> + <kbd class="kbd-key">Enter</kbd></td><td>Any</td><td>Run active cell and advance to the next cell</td></tr>
+                            <tr><td><kbd class="kbd-key">Ctrl</kbd> + <kbd class="kbd-key">Enter</kbd></td><td>Any</td><td>Run active cell in place</td></tr>
+                            <tr><td><kbd class="kbd-key">Ctrl</kbd> + <kbd class="kbd-key">.</kbd> / <kbd class="kbd-key">Ctrl</kbd> + <kbd class="kbd-key">,</kbd></td><td>Any</td><td>Cycle execution target (Local / Auto / specific worker)</td></tr>
+                            <tr><td><kbd class="kbd-key">Ctrl</kbd> + <kbd class="kbd-key">S</kbd></td><td>Any</td><td>Save active workspace file/notebook (or download <code>.ipynb</code>)</td></tr>
+                            <tr><td><kbd class="kbd-key">Ctrl</kbd> + <kbd class="kbd-key">P</kbd></td><td>Any</td><td>Quick Open workspace file search</td></tr>
+                            <tr><td><kbd class="kbd-key">Ctrl</kbd> + <kbd class="kbd-key">Shift</kbd> + <kbd class="kbd-key">P</kbd></td><td>Any</td><td>Open Command Palette</td></tr>
+                            <tr><td><kbd class="kbd-key">Ctrl</kbd> + <kbd class="kbd-key">F</kbd> / <kbd class="kbd-key">Ctrl</kbd> + <kbd class="kbd-key">H</kbd></td><td>Any</td><td>Find / Find &amp; Replace across the notebook</td></tr>
+                            <tr><td><kbd class="kbd-key">Ctrl</kbd> + <kbd class="kbd-key">B</kbd> / <kbd class="kbd-key">Ctrl</kbd> + <kbd class="kbd-key">`</kbd></td><td>Any</td><td>Toggle Left Sidebar / Toggle Integrated Terminal</td></tr>
+                            <tr><td><kbd class="kbd-key">Tab</kbd> / <kbd class="kbd-key">Shift</kbd> + <kbd class="kbd-key">Tab</kbd></td><td>Edit</td><td>Code autocomplete / Inspect object signature &amp; docstring</td></tr>
+                            <tr><td><kbd class="kbd-key">A</kbd> / <kbd class="kbd-key">B</kbd></td><td>Command</td><td>Insert code cell above / below</td></tr>
+                            <tr><td><kbd class="kbd-key">M</kbd> / <kbd class="kbd-key">Y</kbd> / <kbd class="kbd-key">R</kbd></td><td>Command</td><td>Convert cell to Markdown / Code / Raw</td></tr>
+                            <tr><td><kbd class="kbd-key">D</kbd>, <kbd class="kbd-key">D</kbd></td><td>Command</td><td>Delete active cell</td></tr>
+                            <tr><td><kbd class="kbd-key">Z</kbd> / <kbd class="kbd-key">Shift</kbd> + <kbd class="kbd-key">Z</kbd></td><td>Command</td><td>Undo / Redo cell operation</td></tr>
+                            <tr><td><kbd class="kbd-key">I</kbd>, <kbd class="kbd-key">I</kbd> / <kbd class="kbd-key">0</kbd>, <kbd class="kbd-key">0</kbd></td><td>Command</td><td>Interrupt running execution / Restart kernel</td></tr>
+                            <tr><td><kbd class="kbd-key">?</kbd></td><td>Command</td><td>Open Keyboard Shortcuts cheat sheet modal</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <!-- 14. Troubleshooting -->
+            <section id="troubleshooting">
+                <h2>14. Troubleshooting</h2>
+                <div class="table-scroll">
+                    <table class="docs-table">
+                        <thead>
+                            <tr><th>Symptom</th><th>Likely Cause</th><th>Fix</th></tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td>LAN worker does not appear in Cluster modal</td>
+                                <td>Cluster token mismatch, Windows firewall blocking the Head port, or Wi-Fi blocking UDP broadcast.</td>
+                                <td>Verify <code>CF_CLUSTER_TOKEN</code> matches on Head and Worker. Pass <code>COMM_SERVER_URL=ws://&lt;HEAD_IP&gt;:18780</code> (or <code>:8000</code> for Docker Head) or set <code>CF_DISCOVERY_SUBNET=192.168.x.0/24</code>.</td>
+                            </tr>
+                            <tr>
+                                <td>Laptops on campus/hotel Wi-Fi cannot reach each other</td>
+                                <td>AP/Client Isolation blocks direct device-to-device packets.</td>
+                                <td>Connect both laptops to a local mobile hotspot, or use a free peer-to-peer mesh VPN (such as Tailscale or ZeroTier) and set <code>COMM_SERVER_URL</code> to the Head's mesh IP.</td>
+                            </tr>
+                            <tr>
+                                <td><code>ModuleNotFoundError</code> when running on a worker</td>
+                                <td>The Python package is installed locally on Head but missing on the remote worker.</td>
+                                <td>Click <strong>Install Across Cluster</strong> right on the error banner in the cell output, or install the package via <strong>Cluster &rarr; Patch Manager</strong>.</td>
+                            </tr>
+                            <tr>
+                                <td>AWS EC2 worker goes offline after stopping and starting the instance</td>
+                                <td>EC2 assigned a new public IPv4 address (or your local IP changed for the Security Group).</td>
+                                <td>Open <strong>Cluster &rarr; Hooks</strong> on that cloud node, configure <code>aws-ec2</code> with its Instance ID and Security Group ID, and click <strong>Test &amp; Reconnect</strong>.</td>
+                            </tr>
+                            <tr>
+                                <td><code>cf-cloud-worker</code> reports missing GPU</td>
+                                <td>NVIDIA drivers or <code>nvidia-ml-py</code> not installed, or Docker missing <code>--gpus all</code>.</td>
+                                <td>Run <code>cf-cloud-worker doctor</code> and <code>nvidia-smi</code> on the host. For Docker, include <code>-f docker-compose.gpu.yml</code>.</td>
+                            </tr>
+                            <tr>
+                                <td>Desktop launcher says port is busy</td>
+                                <td>Another process is already bound to the default port.</td>
+                                <td>ComputeFabric automatically picks the next free port, or specify one explicitly with <code>computefabric start --port 19000</code>.</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        </main>
+
+        <!-- Right On-This-Page TOC -->
+        <aside class="docs-right" aria-label="On this page">
+            <div class="toc-title">On This Page</div>
+            <ul class="toc-list">
+                <li><a href="#prerequisites">1. Prerequisites</a></li>
+                <li><a href="#download-source">2. Downloading</a></li>
+                <li><a href="#install-native">3. Desktop App Install</a></li>
+                <li><a href="#install-docker">4. Docker Head Install</a></li>
+                <li><a href="#connect-lan-workers">5. LAN Workers</a></li>
+                <li><a href="#install-cloud-worker">6. Cloud &amp; GPU Workers</a></li>
+                <li><a href="#tutorial">7. 5-Minute Tutorial</a></li>
+                <li><a href="#workbench-guide">8. Workbench Guide</a></li>
+                <li><a href="#cloud-hooks">9. Cloud Lifecycle Hooks</a></li>
+                <li><a href="#python-api">10. Python cf API</a></li>
+                <li><a href="#cli-reference">11. CLI Reference</a></li>
+                <li><a href="#env-reference">12. Env Variables</a></li>
+                <li><a href="#shortcuts">13. Shortcuts</a></li>
+                <li><a href="#troubleshooting">14. Troubleshooting</a></li>
+            </ul>
+        </aside>
+    </div>
+
+    <footer class="site-footer">
+        <div class="docs-container footer-inner">
+            <div class="brand">
+                <img src="/assets/computefabric.png" alt="ComputeFabric" />
+                <span>ComputeFabric</span>
+                <span style="color:var(--ink-muted);font-weight:400;">&middot; Apache 2.0 License</span>
+            </div>
+            <div class="footer-links">
+                <a href="/">Home</a>
+                <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric" target="_blank" rel="noopener noreferrer">GitHub</a>
+                <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+            </div>
+        </div>
+    </footer>
+
+    <script src="/app.js"></script>
+</body>
+</html>

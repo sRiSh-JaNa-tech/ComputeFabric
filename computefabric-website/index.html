@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ComputeFabric — Distributed Python Notebooks Across LAN &amp; Cloud</title>
+    <meta name="description" content="Run an offline-capable Python notebook on your laptop and pool CPU, RAM, and GPU compute from nearby computers and cloud VMs. Free, open-source (Apache 2.0), zero accounts." />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#0d1117" />
+    <!-- Paste your Google Search Console HTML tag below after creating the property if using meta-tag verification -->
+    <!-- <meta name="google-site-verification" content="YOUR_VERIFICATION_TOKEN" /> -->
+    <link rel="canonical" href="https://computefabric.pages.dev/" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="ComputeFabric" />
+    <meta property="og:title" content="ComputeFabric — Distributed Python Notebooks Across LAN &amp; Cloud" />
+    <meta property="og:description" content="Pool idle laptops, GPU desktops, and cloud VMs into one distributed Python notebook cluster. Free, open-source (Apache 2.0), zero accounts." />
+    <meta property="og:url" content="https://computefabric.pages.dev/" />
+    <meta property="og:image" content="https://computefabric.pages.dev/assets/og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+
+    <!-- Twitter Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="ComputeFabric — Distributed Python Notebooks Across LAN &amp; Cloud" />
+    <meta name="twitter:description" content="Pool idle laptops, GPU desktops, and cloud VMs into one distributed Python notebook cluster." />
+    <meta name="twitter:image" content="https://computefabric.pages.dev/assets/og-card.png" />
+
+    <!-- Structured Data -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "ComputeFabric",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Windows, macOS, Linux",
+      "softwareVersion": "0.2.0",
+      "url": "https://computefabric.pages.dev/",
+      "downloadUrl": "https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-win-x64.exe",
+      "codeRepository": "https://github.com/sRiSh-JaNa-tech/ComputeFabric",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "description": "Open-source distributed Python notebook that pools idle laptops, GPU desktops, and cloud VMs into one compute cluster with zero inbound worker ports.",
+      "image": "https://computefabric.pages.dev/assets/og-card.png",
+      "author": {
+        "@type": "Person",
+        "name": "Srish Jana",
+        "url": "https://github.com/sRiSh-JaNa-tech"
+      },
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      }
+    }
+    </script>
+    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+    <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+    <!-- Navigation -->
+    <header class="site-header">
+        <div class="container nav-inner">
+            <a href="/" class="brand">
+                <img src="/assets/computefabric.png" alt="ComputeFabric" />
+                <span>ComputeFabric</span>
+                <span class="version-pill">v0.2</span>
+            </a>
+
+            <nav class="nav-links" id="site-nav-links" aria-label="Primary">
+                <a href="#download">Download</a>
+                <a href="#features">Features</a>
+                <a href="#preview">Live Preview</a>
+                <a href="/docs">Documentation</a>
+            </nav>
+
+            <div class="nav-actions">
+                <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch light or dark theme" title="Switch theme">
+                    <svg class="icon-sm" id="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
+                        <circle cx="12" cy="12" r="4"/>
+                        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+                    </svg>
+                    <svg class="icon-sm" id="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+                    </svg>
+                </button>
+                <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-secondary">
+                    <svg class="icon-sm" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.06 11.06 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.26 5.68.41.36.78 1.07.78 2.15 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
+                    </svg>
+                    <span>GitHub</span>
+                </a>
+                <button type="button" class="icon-btn mobile-menu-btn" id="mobile-menu-btn" aria-label="Menu">
+                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                        <line x1="4" y1="6" x2="20" y2="6"/>
+                        <line x1="4" y1="12" x2="20" y2="12"/>
+                        <line x1="4" y1="18" x2="20" y2="18"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+    </header>
+
+    <main>
+        <!-- Hero -->
+        <section class="hero-section">
+            <div class="container hero-grid">
+                <div>
+                    <span class="hero-kicker">Open-Source Distributed Python Notebook</span>
+                    <h1>Pool laptops, workstations, and cloud GPUs into one Python notebook.</h1>
+                    <p class="hero-lead">
+                        ComputeFabric lets you run an offline-capable Jupyter-style notebook on your computer and
+                        distribute cells or <code class="mono">cf.map()</code> functions across other machines on your network or cloud VMs—with no accounts and no paid services.
+                    </p>
+                    <div class="hero-actions">
+                        <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-win-x64.exe" class="btn btn-primary">Download Windows Setup (.exe)</a>
+                        <a href="#download" class="btn btn-secondary">All Install Options</a>
+                        <a href="/docs" class="btn btn-subtle">Read the Docs</a>
+                    </div>
+                    <div class="hero-meta-row">
+                        <span>Apache 2.0 License</span>
+                        <span>&middot;</span>
+                        <span>Self-Contained Windows Setup (No Python/Node Required)</span>
+                        <span>&middot;</span>
+                        <span>macOS, Linux &amp; Docker</span>
+                    </div>
+                </div>
+
+                <!-- Immediate Install Box -->
+                <div class="hero-install-box" data-tab-group>
+                    <div class="install-box-tabs" role="tablist" aria-label="Install method">
+                        <button type="button" class="install-tab-btn active" role="tab" aria-selected="true" data-tab-btn="win">Windows</button>
+                        <button type="button" class="install-tab-btn" role="tab" aria-selected="false" data-tab-btn="unix">macOS / Linux</button>
+                        <button type="button" class="install-tab-btn" role="tab" aria-selected="false" data-tab-btn="docker">Docker</button>
+                    </div>
+
+                    <div class="install-box-panel active" data-tab-panel="win">
+                        <p class="install-box-note">One-click Windows installer — bundles Python 3.11 &amp; Node.js 22 with zero prerequisites:</p>
+                        <div class="code-block" style="margin:0;">
+                            <div class="code-block-header">
+                                <span>Windows 10 / 11 (64-bit)</span>
+                                <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest" target="_blank" rel="noopener noreferrer" class="text-link" style="font-size:0.8rem;">Release notes &rarr;</a>
+                            </div>
+                            <pre><code>1. Download ComputeFabric-Setup-win-x64.exe
+2. Double-click to install (no admin rights required)
+3. Launch ComputeFabric Notebook from your Desktop icon</code></pre>
+                        </div>
+                        <div class="install-box-footer">
+                            <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-win-x64.exe" class="btn btn-sm btn-primary">Download Setup (.exe)</a>
+                            <a href="/docs#install-native" class="text-link">CLI / source install &rarr;</a>
+                        </div>
+                    </div>
+
+                    <div class="install-box-panel" data-tab-panel="unix">
+                        <p class="install-box-note">Build once and launch ComputeFabric directly in your browser:</p>
+                        <div class="code-block" style="margin:0;">
+                            <div class="code-block-header">
+                                <span>Bash / Zsh</span>
+                                <button type="button" class="copy-btn" data-copy-target="hero-unix">Copy</button>
+                            </div>
+                            <pre><code id="hero-unix">git clone https://github.com/sRiSh-JaNa-tech/ComputeFabric.git
+cd ComputeFabric/computefabric
+(cd comm_server &amp;&amp; npm install &amp;&amp; npm run build)
+pip install -e .
+python -m computefabric_app start</code></pre>
+                        </div>
+                        <div class="install-box-footer">
+                            <span>Opens automatically in Chrome</span>
+                            <a href="/docs#install-native" class="text-link">Full install docs &rarr;</a>
+                        </div>
+                    </div>
+
+                    <div class="install-box-panel" data-tab-panel="docker">
+                        <p class="install-box-note">Start the Head computer with a single Docker Compose command:</p>
+                        <div class="code-block" style="margin:0;">
+                            <div class="code-block-header">
+                                <span>Docker Compose</span>
+                                <button type="button" class="copy-btn" data-copy-target="hero-docker">Copy</button>
+                            </div>
+                            <pre><code id="hero-docker">git clone https://github.com/sRiSh-JaNa-tech/ComputeFabric.git
+cd ComputeFabric/computefabric
+cp .env.example .env
+docker compose -f docker-compose.head.yml up --build -d</code></pre>
+                        </div>
+                        <div class="install-box-footer">
+                            <span>Open <code>http://localhost:8000</code></span>
+                            <a href="/docs#install-docker" class="text-link">Worker setup &rarr;</a>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Download & Installation Paths -->
+        <section class="band band-subtle" id="download">
+            <div class="container">
+                <div class="section-header">
+                    <h2>Choose how you want to download and run ComputeFabric</h2>
+                    <p>Start on a single laptop in minutes, then add LAN laptops or cloud GPU VMs whenever you need more compute.</p>
+                </div>
+
+                <div class="download-grid">
+                    <article class="dl-card">
+                        <div class="dl-card-head">
+                            <h3>1. Windows Setup (.exe)</h3>
+                        </div>
+                        <p>Single-file self-contained installer that sets up a Desktop &amp; Start Menu icon and launches straight into your browser.</p>
+                        <ul class="dl-reqs">
+                            <li>Bundles Python 3.11 &amp; Node.js 22 LTS — zero prerequisites</li>
+                            <li>No Docker, Git, or admin rights required</li>
+                            <li>Includes <code>computefabric</code> CLI &amp; works 100% offline</li>
+                        </ul>
+                        <div class="dl-card-actions">
+                            <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-win-x64.exe" class="btn btn-sm btn-primary">Download Setup (.exe)</a>
+                            <a href="/docs#install-native" class="btn btn-sm btn-secondary">Install Guide</a>
+                        </div>
+                    </article>
+
+                    <article class="dl-card">
+                        <div class="dl-card-head">
+                            <h3>2. Docker LAN Cluster</h3>
+                        </div>
+                        <p>Run the Head and any number of worker laptops in isolated containers on the same Wi-Fi or Ethernet network.</p>
+                        <ul class="dl-reqs">
+                            <li>Docker Desktop (Windows/macOS) or Docker Engine (Linux)</li>
+                            <li>Automatic LAN discovery with shared token</li>
+                            <li>Zero inbound ports required on worker laptops</li>
+                        </ul>
+                        <div class="dl-card-actions">
+                            <a href="/docs#install-docker" class="btn btn-sm btn-primary">Docker Guide</a>
+                            <a href="/docs#connect-lan-workers" class="btn btn-sm btn-secondary">Add Workers</a>
+                        </div>
+                    </article>
+
+                    <article class="dl-card">
+                        <div class="dl-card-head">
+                            <h3>3. Cloud &amp; GPU Worker CLI</h3>
+                        </div>
+                        <p>Install the standalone Python worker on any AWS EC2, GCP, Azure, or university GPU server with watchdog restarts and lifecycle hooks.</p>
+                        <ul class="dl-reqs">
+                            <li><code>pip install ./computefabric[ml,gpu]</code></li>
+                            <li>Built-in <code>systemd</code> service generator</li>
+                            <li>Auto-reconnects after VM stop/start IP changes</li>
+                        </ul>
+                        <div class="dl-card-actions">
+                            <a href="/docs#install-cloud-worker" class="btn btn-sm btn-primary">Cloud Setup</a>
+                            <a href="/docs#cloud-hooks" class="btn btn-sm btn-secondary">Lifecycle Hooks</a>
+                        </div>
+                    </article>
+                </div>
+            </div>
+        </section>
+
+        <!-- Key Capabilities -->
+        <section class="band" id="features">
+            <div class="container">
+                <div class="section-header">
+                    <h2>Built for interactive Python work and multi-machine scale</h2>
+                    <p>Familiar notebook ergonomics paired with straightforward distributed primitives.</p>
+                </div>
+
+                <div class="cap-grid">
+                    <div class="cap-item">
+                        <h3>
+                            <svg class="icon-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+                            <span>Simple Python API</span>
+                        </h3>
+                        <p>Use <code class="mono">cf.map()</code>, <code class="mono">cf.submit()</code>, <code class="mono">cf.gather()</code>, and <code class="mono">cf.cluster_info()</code> inside any cell. Falls back cleanly to local execution when no workers are attached.</p>
+                    </div>
+
+                    <div class="cap-item">
+                        <h3>
+                            <svg class="icon-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+                            <span>Complete Offline Workbench</span>
+                        </h3>
+                        <p>Multi-tab notebooks and CodeMirror file editing, searchable Variable Inspector with DataFrame previews, step debugger, integrated terminal, checkpoints, and 5 export formats.</p>
+                    </div>
+
+                    <div class="cap-item">
+                        <h3>
+                            <svg class="icon-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49"/></svg>
+                            <span>Automatic LAN Discovery</span>
+                        </h3>
+                        <p>Workers on the same network find your Head automatically using your shared cluster token—without manually copying IP addresses or opening inbound worker firewalls.</p>
+                    </div>
+
+                    <div class="cap-item">
+                        <h3>
+                            <svg class="icon-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                            <span>Cloud Lifecycle Hooks</span>
+                        </h3>
+                        <p>Stop and restart AWS EC2 or cloud VMs freely. Configure built-in EC2 or custom shell hooks so ComputeFabric automatically resolves new IPs and updates firewall rules.</p>
+                    </div>
+
+                    <div class="cap-item">
+                        <h3>
+                            <svg class="icon-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/></svg>
+                            <span>Cluster Package &amp; Ops Tools</span>
+                        </h3>
+                        <p>Install missing packages across all connected workers in one click directly from a <code class="mono">ModuleNotFoundError</code>, tag worker groups, and run fleet maintenance commands.</p>
+                    </div>
+
+                    <div class="cap-item">
+                        <h3>
+                            <svg class="icon-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                            <span>Resilient Worker Execution</span>
+                        </h3>
+                        <p>Supervised workers automatically recover from crashed subprocesses, support GPU-pinned scheduling (<code class="mono">require_gpu=True</code>), and bridge mixed Python 3.10–3.12 versions.</p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Clean Interactive Notebook Preview -->
+        <section class="band band-subtle" id="preview">
+            <div class="container">
+                <div class="section-header">
+                    <h2>Interactive notebook preview</h2>
+                    <p>Select a target per cell, run cells individually, or click <strong>Distribute Parallel</strong> to simulate how ComputeFabric routes work across connected nodes.</p>
+                </div>
+
+                <div class="nb-preview">
+                    <div class="nb-bar">
+                        <div class="nb-bar-left">
+                            <span class="nb-file">cluster_quickstart.ipynb</span>
+                            <span class="nb-status">3 workers connected</span>
+                        </div>
+                        <div class="nb-bar-actions">
+                            <button type="button" class="btn btn-sm btn-secondary" id="nb-run-all">Run All</button>
+                            <button type="button" class="btn btn-sm btn-primary" id="nb-parallel">Distribute Parallel</button>
+                        </div>
+                    </div>
+
+                    <div class="nb-layout">
+                        <div class="nb-cells">
+                            <div class="nb-cell active" data-nb-cell="0">
+                                <div class="nb-cell-head">
+                                    <div class="nb-cell-left">
+                                        <button type="button" class="nb-play" data-nb-run="0" aria-label="Run cell 1">&#9654;</button>
+                                        <span class="nb-prompt" id="nb-prompt-0">In [1]:</span>
+                                        <select class="nb-select" id="nb-target-0" aria-label="Target for cell 1">
+                                            <option value="auto" selected>Auto (Cluster)</option>
+                                            <option value="local">Local Kernel</option>
+                                            <option value="alice-laptop">alice-laptop</option>
+                                            <option value="lab-workstation">lab-workstation</option>
+                                            <option value="aws-gpu-01">aws-gpu-01</option>
+                                        </select>
+                                    </div>
+                                    <span class="nb-meta tabular" id="nb-meta-0">ready</span>
+                                </div>
+                                <pre class="nb-code"><code><span class="tok-com"># Check connected workers and available hardware</span>
+<span class="tok-var">cf</span>.<span class="tok-fn">cluster_info</span>()</code></pre>
+                                <div class="nb-out" id="nb-out-0">Click Play to inspect connected workers.</div>
+                            </div>
+
+                            <div class="nb-cell" data-nb-cell="1">
+                                <div class="nb-cell-head">
+                                    <div class="nb-cell-left">
+                                        <button type="button" class="nb-play" data-nb-run="1" aria-label="Run cell 2">&#9654;</button>
+                                        <span class="nb-prompt" id="nb-prompt-1">In [2]:</span>
+                                        <select class="nb-select" id="nb-target-1" aria-label="Target for cell 2">
+                                            <option value="auto" selected>Auto (Cluster)</option>
+                                            <option value="local">Local Kernel</option>
+                                            <option value="alice-laptop">alice-laptop</option>
+                                            <option value="lab-workstation">lab-workstation</option>
+                                            <option value="aws-gpu-01">aws-gpu-01</option>
+                                        </select>
+                                    </div>
+                                    <span class="nb-meta tabular" id="nb-meta-1">ready</span>
+                                </div>
+                                <pre class="nb-code"><code><span class="tok-kw">def</span> <span class="tok-fn">train_trial</span>(trial_id):
+    <span class="tok-kw">import</span> socket
+    <span class="tok-kw">return</span> {<span class="tok-str">"trial"</span>: trial_id, <span class="tok-str">"node"</span>: socket.gethostname(), <span class="tok-str">"auc"</span>: round(<span class="tok-num">0.912</span> + (trial_id % <span class="tok-num">7</span>) * <span class="tok-num">0.009</span>, <span class="tok-num">4</span>)}
+
+results = <span class="tok-var">cf</span>.<span class="tok-fn">map</span>(train_trial, range(<span class="tok-num">24</span>))
+best = max(results, key=<span class="tok-kw">lambda</span> r: r[<span class="tok-str">"auc"</span>])
+print(<span class="tok-str">f"Best AUC={best['auc']} on {best['node']}"</span>)</code></pre>
+                                <div class="nb-out" id="nb-out-1">Click Play to distribute 24 trials with cf.map().</div>
+                            </div>
+
+                            <div class="nb-cell" data-nb-cell="2">
+                                <div class="nb-cell-head">
+                                    <div class="nb-cell-left">
+                                        <button type="button" class="nb-play" data-nb-run="2" aria-label="Run cell 3">&#9654;</button>
+                                        <span class="nb-prompt" id="nb-prompt-2">In [3]:</span>
+                                        <select class="nb-select" id="nb-target-2" aria-label="Target for cell 3">
+                                            <option value="aws-gpu-01" selected>aws-gpu-01</option>
+                                            <option value="auto">Auto (Cluster)</option>
+                                            <option value="alice-laptop">alice-laptop</option>
+                                            <option value="lab-workstation">lab-workstation</option>
+                                        </select>
+                                    </div>
+                                    <span class="nb-meta tabular" id="nb-meta-2">ready</span>
+                                </div>
+                                <pre class="nb-code"><code><span class="tok-com"># Route a GPU job to a CUDA worker</span>
+fut = <span class="tok-var">cf</span>.<span class="tok-fn">submit</span>(benchmark_matmul, size=<span class="tok-num">4096</span>, require_gpu=<span class="tok-kw">True</span>)
+print(<span class="tok-var">cf</span>.<span class="tok-fn">gather</span>([fut])[<span class="tok-num">0</span>])</code></pre>
+                                <div class="nb-out" id="nb-out-2">Click Play to run a GPU-targeted task.</div>
+                            </div>
+                        </div>
+
+                        <aside class="nb-sidebar" aria-label="Simulated cluster workers">
+                            <div class="nb-sidebar-head">
+                                <span>Workers</span>
+                                <span class="tabular" id="nb-running">0 active</span>
+                            </div>
+
+                            <div class="nb-worker" id="nb-worker-alice-laptop">
+                                <div class="nb-worker-row"><span>alice-laptop</span><span style="color:var(--ink-muted);font-weight:400;">LAN</span></div>
+                                <div class="nb-worker-sub">16 cores &middot; 32 GB RAM</div>
+                                <div class="nb-meter">
+                                    <span>CPU</span>
+                                    <div class="nb-meter-track"><div class="nb-meter-fill" id="nb-bar-alice-laptop" style="width:12%;"></div></div>
+                                    <span class="tabular" id="nb-pct-alice-laptop">12%</span>
+                                </div>
+                            </div>
+
+                            <div class="nb-worker" id="nb-worker-lab-workstation">
+                                <div class="nb-worker-row"><span>lab-workstation</span><span style="color:var(--ink-muted);font-weight:400;">LAN</span></div>
+                                <div class="nb-worker-sub">16 cores &middot; 64 GB RAM</div>
+                                <div class="nb-meter">
+                                    <span>CPU</span>
+                                    <div class="nb-meter-track"><div class="nb-meter-fill" id="nb-bar-lab-workstation" style="width:8%;"></div></div>
+                                    <span class="tabular" id="nb-pct-lab-workstation">8%</span>
+                                </div>
+                            </div>
+
+                            <div class="nb-worker" id="nb-worker-aws-gpu-01">
+                                <div class="nb-worker-row"><span>aws-gpu-01</span><span style="color:var(--primary);font-weight:500;">GPU</span></div>
+                                <div class="nb-worker-sub">8 cores &middot; NVIDIA T4 16 GB</div>
+                                <div class="nb-meter">
+                                    <span>GPU</span>
+                                    <div class="nb-meter-track"><div class="nb-meter-fill" id="nb-bar-aws-gpu-01" style="width:5%;"></div></div>
+                                    <span class="tabular" id="nb-pct-aws-gpu-01">5%</span>
+                                </div>
+                            </div>
+
+                            <div class="nb-log" id="nb-log">Cluster idle</div>
+                        </aside>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Documentation Reference -->
+        <section class="band">
+            <div class="container">
+                <div class="agent-banner">
+                    <div>
+                        <h3>Complete step-by-step documentation</h3>
+                        <p>
+                            Explore OS-specific install commands, Python <code class="mono">cf</code> API guides, cloud lifecycle hooks, and troubleshooting tables.
+                        </p>
+                    </div>
+                    <div class="hero-actions" style="margin:0;">
+                        <a href="/docs" class="btn btn-primary">Open Documentation</a>
+                        <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">View on GitHub</a>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <!-- Footer -->
+    <footer class="site-footer">
+        <div class="container footer-inner">
+            <div class="brand">
+                <img src="/assets/computefabric.png" alt="ComputeFabric" />
+                <span>ComputeFabric</span>
+                <span style="color:var(--ink-muted);font-weight:400;">&middot; Apache 2.0 License</span>
+            </div>
+            <div class="footer-links">
+                <a href="/docs">Documentation</a>
+                <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/tree/main/examples" target="_blank" rel="noopener noreferrer">Examples</a>
+                <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+                <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric" target="_blank" rel="noopener noreferrer">GitHub</a>
+            </div>
+        </div>
+    </footer>
+
+    <script src="/app.js"></script>
+</body>
+</html>
