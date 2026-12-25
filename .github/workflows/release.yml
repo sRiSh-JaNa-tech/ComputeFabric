@@ -71,11 +71,13 @@ jobs:
       - name: Build self-contained Windows Setup (.exe)
         shell: pwsh
         run: |
-          $argsList = @("-Version", "${{ steps.meta.outputs.version }}")
-          if ("${{ inputs.include_ml }}" -eq "true") {
-            $argsList += "-IncludeML"
+          $buildParams = @{
+            Version = "${{ steps.meta.outputs.version }}"
           }
-          & .\computefabric\installer\windows\build_windows_installer.ps1 @argsList
+          if ("${{ inputs.include_ml }}" -eq "true") {
+            $buildParams["IncludeML"] = $true
+          }
+          & .\computefabric\installer\windows\build_windows_installer.ps1 @buildParams
 
       - name: End-to-end silent install, launch, and uninstall test
         shell: pwsh
