@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 340" width="920" height="340" role="img" aria-label="How ComputeFabric Works — Hybrid LAN and Cloud Distributed Compute Architecture">
+  <defs>
+    <pattern id="dot-grid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="0.9" fill="#d0d7de" opacity="0.8" />
+    </pattern>
+
+    <linearGradient id="accent-cyan-indigo" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7" />
+      <stop offset="100%" stop-color="#4f46e5" />
+    </linearGradient>
+
+    <linearGradient id="accent-emerald" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669" />
+      <stop offset="100%" stop-color="#0284c7" />
+    </linearGradient>
+
+    <clipPath id="frame-clip">
+      <rect x="0.5" y="0.5" width="919" height="339" rx="14" />
+    </clipPath>
+  </defs>
+
+  <style>
+    .sans {
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    }
+    @keyframes flow-fwd {
+      0% { stroke-dashoffset: 120; }
+      100% { stroke-dashoffset: 0; }
+    }
+    @keyframes flow-rev {
+      0% { stroke-dashoffset: 0; }
+      100% { stroke-dashoffset: 120; }
+    }
+    @keyframes pulse-live {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+    .pulse-fwd {
+      stroke-dasharray: 16 104;
+      animation: flow-fwd 2.8s linear infinite;
+    }
+    .pulse-rev {
+      stroke-dasharray: 16 104;
+      animation: flow-rev 3.2s linear infinite;
+    }
+    .live-dot {
+      animation: pulse-live 2.6s ease-in-out infinite;
+    }
+  </style>
+
+  <!-- Background Frame -->
+  <g clip-path="url(#frame-clip)">
+    <rect x="0" y="0" width="920" height="340" fill="#ffffff" />
+    <rect x="0" y="0" width="920" height="340" fill="url(#dot-grid)" />
+    <rect x="28" y="0" width="140" height="2" fill="url(#accent-cyan-indigo)" />
+  </g>
+  <rect x="0.5" y="0.5" width="919" height="339" rx="14" fill="none" stroke="#d0d7de" stroke-width="1" />
+
+  <!-- Top Header -->
+  <circle cx="32" cy="27" r="3.5" fill="#0284c7" class="live-dot" />
+  <text x="44" y="31" class="mono" font-size="11" font-weight="600" letter-spacing="1.3" fill="#59636e">
+    COMPUTEFABRIC · EXECUTION &amp; DISCOVERY FLOW
+  </text>
+  <text x="892" y="31" text-anchor="end" class="mono" font-size="10.5" fill="#656d76">
+    ZERO INBOUND WORKER PORTS · HYBRID LAN + CLOUD
+  </text>
+
+  <!-- ==================== CONNECTORS ==================== -->
+  <path d="M 244 176 L 316 176" fill="none" stroke="#d0d7de" stroke-width="1.5" />
+  <path d="M 244 176 L 316 176" fill="none" stroke="url(#accent-cyan-indigo)" stroke-width="2" stroke-linecap="round" class="pulse-fwd" />
+  <text x="280" y="166" text-anchor="middle" class="mono" font-size="9.5" fill="#59636e">HTTP / WS</text>
+
+  <path d="M 564 140 C 594 140, 594 114, 628 114" fill="none" stroke="#d0d7de" stroke-width="1.5" />
+  <path d="M 564 140 C 594 140, 594 114, 628 114" fill="none" stroke="url(#accent-emerald)" stroke-width="2" stroke-linecap="round" class="pulse-rev" />
+  <text x="596" y="102" text-anchor="middle" class="mono" font-size="8.5" fill="#059669">LAN · WS</text>
+
+  <path d="M 564 218 C 594 218, 594 244, 628 244" fill="none" stroke="#d0d7de" stroke-width="1.5" />
+  <path d="M 564 218 C 594 218, 594 244, 628 244" fill="none" stroke="url(#accent-cyan-indigo)" stroke-width="2" stroke-linecap="round" class="pulse-fwd" />
+  <text x="596" y="266" text-anchor="middle" class="mono" font-size="9" fill="#4f46e5">WS :8765</text>
+
+  <!-- ==================== COLUMN 1: NOTEBOOK WORKBENCH ==================== -->
+  <g transform="translate(28, 56)">
+    <rect x="0" y="0" width="216" height="248" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1" />
+    <rect x="14" y="0" width="188" height="2.5" rx="1.25" fill="#0284c7" />
+
+    <text x="16" y="26" class="mono" font-size="10" font-weight="600" letter-spacing="1" fill="#0284c7">01 · WRITE &amp; DISPATCH</text>
+    <text x="16" y="48" class="sans" font-size="16" font-weight="700" fill="#1f2328">Notebook Workbench</text>
+    <text x="16" y="66" class="mono" font-size="10.5" fill="#59636e">Desktop :18780 · Docker :8000</text>
+
+    <line x1="16" y1="80" x2="200" y2="80" stroke="#e5e9ef" stroke-width="1" />
+
+    <rect x="16" y="92" width="184" height="34" rx="7" fill="#ffffff" stroke="#d0d7de" stroke-width="1" />
+    <text x="26" y="107" class="mono" font-size="11" font-weight="600" fill="#1f2328">cf.map() / cf.submit()</text>
+    <text x="26" y="120" class="sans" font-size="10" fill="#59636e">Auto-chunking &amp; retries</text>
+
+    <rect x="16" y="134" width="184" height="34" rx="7" fill="#ffffff" stroke="#d0d7de" stroke-width="1" />
+    <text x="26" y="149" class="mono" font-size="11" font-weight="600" fill="#1f2328">Parallel Multi-Cell</text>
+    <text x="26" y="162" class="sans" font-size="10" fill="#59636e">Shift+Click &amp; fire concurrently</text>
+
+    <rect x="16" y="176" width="184" height="34" rx="7" fill="#ffffff" stroke="#d0d7de" stroke-width="1" />
+    <text x="26" y="191" class="mono" font-size="11" font-weight="600" fill="#1f2328">Full Jupyter UX</text>
+    <text x="26" y="204" class="sans" font-size="10" fill="#59636e">Debugger, terminal, KaTeX, .ipynb</text>
+
+    <text x="16" y="233" class="mono" font-size="10" fill="#656d76">Flask + Waitress + IPython</text>
+  </g>
+
+  <!-- ==================== COLUMN 2: HEAD COORDINATOR ==================== -->
+  <g transform="translate(316, 56)">
+    <rect x="0" y="0" width="248" height="248" rx="12" fill="#f6f8fa" stroke="#0284c7" stroke-opacity="0.5" stroke-width="1.2" />
+    <rect x="14" y="0" width="220" height="2.5" rx="1.25" fill="url(#accent-cyan-indigo)" />
+
+    <text x="16" y="26" class="mono" font-size="10" font-weight="600" letter-spacing="1" fill="#4f46e5">02 · COORDINATE &amp; SCHEDULE</text>
+    <text x="16" y="48" class="sans" font-size="16" font-weight="700" fill="#1f2328">Head Coordinator</text>
+    <text x="16" y="66" class="mono" font-size="10.5" fill="#59636e">comm_server · Single-Port Gateway</text>
+
+    <line x1="16" y1="80" x2="232" y2="80" stroke="#e5e9ef" stroke-width="1" />
+
+    <rect x="16" y="92" width="216" height="44" rx="7" fill="#ffffff" stroke="#d0d7de" stroke-width="1" />
+    <text x="26" y="109" class="mono" font-size="11" font-weight="600" fill="#0284c7">Load-Aware Scheduler</text>
+    <text x="26" y="125" class="sans" font-size="10.5" fill="#59636e">Ranks free RAM, CPU, slots &amp; GPU VRAM</text>
+
+    <rect x="16" y="144" width="216" height="44" rx="7" fill="#ffffff" stroke="#d0d7de" stroke-width="1" />
+    <text x="26" y="161" class="mono" font-size="11" font-weight="600" fill="#059669">SHA-256 Token Discovery</text>
+    <text x="26" y="177" class="sans" font-size="10.5" fill="#59636e">UDP :5381 + /_cf/discover · no plaintext keys</text>
+
+    <rect x="16" y="196" width="216" height="38" rx="7" fill="#ffffff" stroke="#d0d7de" stroke-width="1" />
+    <text x="26" y="212" class="mono" font-size="10.5" font-weight="600" fill="#1f2328">SQLite WAL · Encrypted Secrets</text>
+    <text x="26" y="226" class="sans" font-size="10" fill="#59636e">Task history, failover, node block/reconnect</text>
+  </g>
+
+  <!-- ==================== COLUMN 3: COMPUTE SWARM ==================== -->
+  <g transform="translate(628, 56)">
+    <rect x="0" y="0" width="264" height="116" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1" />
+    <rect x="14" y="0" width="236" height="2.5" rx="1.25" fill="#059669" />
+
+    <text x="16" y="24" class="mono" font-size="10" font-weight="600" letter-spacing="1" fill="#059669">03A · LAN WORKERS</text>
+    <text x="16" y="45" class="sans" font-size="15" font-weight="700" fill="#1f2328">Idle Laptops &amp; Desktops</text>
+    <text x="16" y="65" class="sans" font-size="11.5" fill="#59636e">Auto-discovers matching Head via LAN.</text>
+    <text x="16" y="82" class="sans" font-size="11.5" fill="#59636e">Outbound-only WS · zero firewall rules.</text>
+    <text x="16" y="103" class="mono" font-size="10" fill="#656d76">ProcessPoolExecutor · Watchdog · cgroup specs</text>
+  </g>
+
+  <g transform="translate(628, 188)">
+    <rect x="0" y="0" width="264" height="116" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1" />
+    <rect x="14" y="0" width="236" height="2.5" rx="1.25" fill="#4f46e5" />
+
+    <text x="16" y="24" class="mono" font-size="10" font-weight="600" letter-spacing="1" fill="#4f46e5">03B · CLOUD &amp; GPU NODES</text>
+    <text x="16" y="45" class="sans" font-size="15" font-weight="700" fill="#1f2328">Cloud VMs &amp; NVIDIA GPUs</text>
+    <text x="16" y="65" class="sans" font-size="11.5" fill="#59636e">cf-cloud-worker or unified Docker image.</text>
+    <text x="16" y="82" class="sans" font-size="11.5" fill="#59636e">Per-GPU isolation · require_gpu=True routing.</text>
+    <text x="16" y="103" class="mono" font-size="10" fill="#656d76">Self-healing supervisor · nvidia-smi telemetry</text>
+  </g>
+</svg>
