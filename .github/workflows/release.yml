@@ -25,10 +25,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22 (build toolchain)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -123,7 +123,7 @@ jobs:
           Write-Host "Silent uninstall PASSED!" -ForegroundColor Green
 
       - name: Upload installer build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ComputeFabric-Windows-Setup-${{ steps.meta.outputs.version }}
           path: |
