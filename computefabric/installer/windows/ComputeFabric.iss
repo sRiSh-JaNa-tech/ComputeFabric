@@ -89,9 +89,9 @@ Filename: "{app}\runtime\python\pythonw.exe"; Parameters: "-m computefabric_app 
 const
   EnvKeyUser = 'Environment';
   EnvKeySystem = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
-  HWND_BROADCAST = $FFFF;
-  WM_SETTINGCHANGE = $001A;
-  SMTO_ABORTIFHUNG = $0002;
+  CF_HWND_BROADCAST = $FFFF;
+  CF_WM_SETTINGCHANGE = $001A;
+  CF_SMTO_ABORTIFHUNG = $0002;
 
 function SendMessageTimeoutW(hWnd: LongWord; Msg: LongWord; wParam: LongWord; lParam: String; fuFlags: LongWord; uTimeout: LongWord; var lpdwResult: LongWord): LongWord;
   external 'SendMessageTimeoutW@user32.dll stdcall';
@@ -100,7 +100,7 @@ procedure BroadcastEnvironmentChange();
 var
   Res: LongWord;
 begin
-  SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, 'Environment', SMTO_ABORTIFHUNG, 5000, Res);
+  SendMessageTimeoutW(CF_HWND_BROADCAST, CF_WM_SETTINGCHANGE, 0, 'Environment', CF_SMTO_ABORTIFHUNG, 5000, Res);
 end;
 
 procedure StopRunningComputeFabric(InstallDir: String);
