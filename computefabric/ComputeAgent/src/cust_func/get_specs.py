@@ -1,6 +1,7 @@
 import os
 import platform
 import re
+import shutil
 import subprocess
 
 import cpuinfo
@@ -57,30 +58,96 @@ def _read_cgroup_cpus():
     return None
 
 
-def _detect_gpus():
-    """Detect NVIDIA GPUs via nvidia-smi if present; returns [] on CPU-only laptops."""
+def _find_nvidia_smi():
+    """Locate nvidia-smi even under minimal systemd/cron PATH environments."""
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    for candidate in (
+        "/usr/bin/nvidia-smi",
+        "/usr/local/nvidia/bin/nvidia-smi",
+        "/usr/local/cuda/bin/nvidia-smi",
+        r"C:\Windows\System32\nvidia-smi.exe",
+        r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def detect_cuda_version():
+    """Return driver-supported CUDA version string (e.g. '12.4') via nvidia-smi, or None."""
+    smi = _find_nvidia_smi()
+    if not smi:
+        return None
     try:
-        output = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=name,memory.total,memory.free",
-                "--format=csv,noheader,nounits",
-            ],
+        out = subprocess.check_output(
+            [smi],
             stderr=subprocess.DEVNULL,
-            timeout=2,
+            timeout=3,
         ).decode("utf-8", errors="ignore")
-        gpus = []
-        for line in output.strip().splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 3:
+        m = re.search(r"CUDA Version:\s*([0-9]+\.[0-9]+)", out)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def _detect_gpus():
+    """Detect NVIDIA GPUs via nvidia-smi (with pynvml fallback); returns [] on CPU-only machines."""
+    smi = _find_nvidia_smi()
+    if smi:
+        try:
+            output = subprocess.check_output(
+                [
+                    smi,
+                    "--query-gpu=name,memory.total,memory.free",
+                    "--format=csv,noheader,nounits",
+                ],
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            ).decode("utf-8", errors="ignore")
+            gpus = []
+            for line in output.strip().splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 3:
+                    gpus.append(
+                        {
+                            "name": parts[0],
+                            "memoryTotalMB": int(float(parts[1])),
+                            "memoryFreeMB": int(float(parts[2])),
+                        }
+                    )
+            if gpus:
+                return gpus
+        except Exception:
+            pass
+
+    # Fallback to nvidia-ml-py (pynvml) if installed
+    try:
+        import pynvml  # type: ignore
+
+        pynvml.nvmlInit()
+        try:
+            count = pynvml.nvmlDeviceGetCount()
+            gpus = []
+            for idx in range(count):
+                handle = pynvml.nvmlDeviceGetHandleByIndex(idx)
+                name = pynvml.nvmlDeviceGetName(handle)
+                if isinstance(name, bytes):
+                    name = name.decode("utf-8", errors="ignore")
+                mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
                 gpus.append(
                     {
-                        "name": parts[0],
-                        "memoryTotalMB": int(float(parts[1])),
-                        "memoryFreeMB": int(float(parts[2])),
+                        "name": name,
+                        "memoryTotalMB": int(mem.total // (1024 * 1024)),
+                        "memoryFreeMB": int(mem.free // (1024 * 1024)),
                     }
                 )
-        return gpus
+            return gpus
+        finally:
+            pynvml.nvmlShutdown()
     except Exception:
         return []
 

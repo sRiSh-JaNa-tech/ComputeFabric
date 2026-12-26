@@ -1,0 +1,38 @@
+{
+  "name": "computefabric-agent",
+  "version": "0.2.0",
+  "description": "One-command ComputeFabric Cloud & GPU Worker Agent CLI (auto-detects NVIDIA CUDA/PyTorch environments)",
+  "keywords": [
+    "computefabric",
+    "distributed-computing",
+    "gpu",
+    "cuda",
+    "pytorch",
+    "python",
+    "notebook",
+    "cloud-worker"
+  ],
+  "homepage": "https://computefabric.pages.dev/",
+  "bugs": {
+    "url": "https://github.com/sRiSh-JaNa-tech/ComputeFabric/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sRiSh-JaNa-tech/ComputeFabric.git",
+    "directory": "computefabric/packages/computefabric-agent"
+  },
+  "license": "Apache-2.0",
+  "author": "Srish Jana",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "computefabric-agent": "./bin/computefabric-agent.js",
+    "cf-cloud-worker": "./bin/computefabric-agent.js"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ]
+}

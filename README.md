@@ -157,10 +157,24 @@ docker compose -f docker-compose.worker.yml -f docker-compose.gpu.yml up -d
 docker compose -f docker-compose.worker.yml -f docker-compose.cloud.yml -f docker-compose.gpu.yml up -d
 ```
 
-**Cloud VM without Docker (`computefabric-cloud` Python Package):**
+**Cloud & GPU VM — One-Step Download Packages (No Git Clone Required):**
+
 ```bash
-pip install "./computefabric[ml,gpu]"
+# Option 1: Single-file Linux x86_64 bundle (any distro, zero Python/root needed; add --install-gpu for CUDA PyTorch)
+curl -fLO https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/computefabric-agent-linux-x86_64.run
+chmod +x computefabric-agent-linux-x86_64.run
+./computefabric-agent-linux-x86_64.run --token "<CF_CLUSTER_TOKEN>" --name "aws-gpu-01"
+
+# Option 2: Ubuntu / Debian .deb package (self-contained + systemd unit)
+curl -fLO https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/computefabric-agent-linux-amd64.deb
+sudo dpkg -i computefabric-agent-linux-amd64.deb
+
+# Option 3: Python package directly into an existing Conda / PyTorch CUDA GPU environment
+pip install https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/computefabric-cloud-latest.tar.gz nvidia-ml-py
 cf-cloud-worker cluster-up --mode server --token "<CF_CLUSTER_TOKEN>" --gpus all
+
+# Option 4: npm / npx CLI (auto-detects CUDA PyTorch environments)
+npx https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/computefabric-agent-npm.tgz run --token "<CF_CLUSTER_TOKEN>" --name "aws-gpu-01"
 ```
 Then add the Cloud VM from the **Cluster Workers** modal in the notebook UI.
 

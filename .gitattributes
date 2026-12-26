@@ -1,0 +1,2 @@
+*.sh text eol=lf
+computefabric/packages/computefabric-agent/bin/*.js text eol=lf

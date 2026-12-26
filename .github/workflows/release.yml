@@ -1,4 +1,4 @@
-name: Release Windows Setup Installer
+name: Release Installers & Cloud Agent Packages
 
 on:
   push:
@@ -7,14 +7,23 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to build/publish (e.g. v0.2.0). Leave empty to build artifact only."
+        description: "Release tag to build/publish (e.g. v0.2.0). Leave empty to build artifacts only."
         required: false
         default: ""
       include_ml:
-        description: "Preinstall optional ML packages (pandas, scikit-learn, seaborn, xgboost, optuna)"
+        description: "Preinstall optional ML packages in Windows Setup (.exe)"
         type: boolean
         required: false
         default: false
+      targets:
+        description: "Which release packages to build"
+        type: choice
+        required: false
+        default: "all"
+        options:
+          - all
+          - cloud-only
+          - windows-only
 
 permissions:
   contents: write
@@ -22,6 +31,7 @@ permissions:
 jobs:
   build-windows-setup:
     name: Build Windows Setup (.exe)
+    if: github.event_name != 'workflow_dispatch' || inputs.targets != 'cloud-only'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -96,7 +106,6 @@ jobs:
           $cfCmd = Join-Path $installDir "bin\computefabric.cmd"
           if (-not (Test-Path $cfCmd)) { throw "Installed CLI wrapper missing: $cfCmd" }
 
-          # Test installed app with isolated PATH (no system Python/Node)
           $origPath = $env:PATH
           try {
             $env:PATH             = "$env:SystemRoot\System32;$env:SystemRoot"
@@ -122,7 +131,7 @@ jobs:
           if ($u.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($u.ExitCode)" }
           Write-Host "Silent uninstall PASSED!" -ForegroundColor Green
 
-      - name: Upload installer build artifacts
+      - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@v7
         with:
           name: ComputeFabric-Windows-Setup-${{ steps.meta.outputs.version }}
@@ -132,7 +141,7 @@ jobs:
             computefabric/dist/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Publish installer assets to GitHub Release
+      - name: Publish Windows installer assets to GitHub Release
         if: steps.meta.outputs.tag != ''
         shell: pwsh
         env:
@@ -149,9 +158,141 @@ jobs:
 
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "Uploading installers to existing release $tag..."
+            Write-Host "Uploading Windows installers to existing release $tag..."
             gh release upload $tag @files --clobber
           } else {
             Write-Host "Creating new GitHub Release $tag..."
             gh release create $tag @files --title "ComputeFabric $tag" --generate-notes
+            if ($LASTEXITCODE -ne 0) {
+              gh release upload $tag @files --clobber
+            }
           }
+
+  build-cloud-packages:
+    name: Build Cloud & GPU Agent Packages (.run, .deb, .whl, npm)
+    if: github.event_name != 'workflow_dispatch' || inputs.targets != 'windows-only'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22 (for npm package build & verification)
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Setup Python 3.11 (for wheel E2E test)
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Resolve version and target tag
+        id: meta
+        run: |
+          TAG=""
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ github.ref_name }}"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            TAG="${{ inputs.release_tag }}"
+          fi
+
+          if [[ "$TAG" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+            VERSION="${BASH_REMATCH[1]}"
+          else
+            VERSION="$(grep -E '^version\s*=' computefabric/pyproject.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+            VERSION="${VERSION:-0.2.0}"
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=$VERSION, tag=$TAG"
+
+      - name: Build Linux .run, .deb, and Python .whl cloud agent packages
+        run: |
+          chmod +x computefabric/installer/cloud/build_cloud_packages.sh
+          ./computefabric/installer/cloud/build_cloud_packages.sh --version "${{ steps.meta.outputs.version }}"
+
+      - name: End-to-end test .deb package install, doctor, and uninstall
+        run: |
+          sudo dpkg -i computefabric/dist/cloud/computefabric-agent-linux-amd64.deb
+          cf-cloud-worker doctor
+          test -f /etc/computefabric/agent.env.example
+          test -f /lib/systemd/system/computefabric-worker.service
+          sudo dpkg -r computefabric-agent
+
+      - name: End-to-end test Python wheel (.whl) in clean virtual environment
+        run: |
+          python -m venv /tmp/cf-whl-test
+          /tmp/cf-whl-test/bin/pip install --quiet "computefabric/dist/cloud/computefabric_cloud-${{ steps.meta.outputs.version }}-py3-none-any.whl"
+          /tmp/cf-whl-test/bin/cf-cloud-worker doctor
+          rm -rf /tmp/cf-whl-test
+
+      - name: Build and end-to-end test computefabric-agent npm package
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          PKG_DIR="computefabric/packages/computefabric-agent"
+          node --check "$PKG_DIR/bin/computefabric-agent.js"
+          (
+            cd "$PKG_DIR"
+            npm version "$VERSION" --no-git-tag-version --allow-same-version
+            npm pack --pack-destination ../../dist/cloud
+          )
+          cp -f "computefabric/dist/cloud/computefabric-agent-${VERSION}.tgz" \
+                "computefabric/dist/cloud/computefabric-agent-npm.tgz"
+
+          # Verify global install & CLI execution with our local wheel
+          npm install -g "computefabric/dist/cloud/computefabric-agent-npm.tgz"
+          computefabric-agent --version
+          CF_CLOUD_PACKAGE_URL="$PWD/computefabric/dist/cloud/computefabric_cloud-${VERSION}-py3-none-any.whl" \
+            computefabric-agent --python "$(which python)" doctor
+          npm uninstall -g computefabric-agent
+
+          # Append npm tarball hashes to SHA256SUMS-cloud.txt
+          (
+            cd computefabric/dist/cloud
+            sha256sum "computefabric-agent-npm.tgz" "computefabric-agent-${VERSION}.tgz" >> SHA256SUMS-cloud.txt
+          )
+
+      - name: Upload Cloud Agent package artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ComputeFabric-Cloud-Agent-${{ steps.meta.outputs.version }}
+          path: |
+            computefabric/dist/cloud/computefabric-agent-linux-x86_64.run
+            computefabric/dist/cloud/computefabric-agent-${{ steps.meta.outputs.version }}-linux-x86_64.run
+            computefabric/dist/cloud/computefabric-agent-linux-amd64.deb
+            computefabric/dist/cloud/computefabric-agent_${{ steps.meta.outputs.version }}_amd64.deb
+            computefabric/dist/cloud/computefabric_cloud-${{ steps.meta.outputs.version }}-py3-none-any.whl
+            computefabric/dist/cloud/computefabric-cloud-latest.tar.gz
+            computefabric/dist/cloud/computefabric-agent-npm.tgz
+            computefabric/dist/cloud/computefabric-agent-${{ steps.meta.outputs.version }}.tgz
+            computefabric/dist/cloud/SHA256SUMS-cloud.txt
+          if-no-files-found: error
+
+      - name: Publish Cloud Agent packages to GitHub Release
+        if: steps.meta.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          FILES=(
+            "computefabric/dist/cloud/computefabric-agent-linux-x86_64.run"
+            "computefabric/dist/cloud/computefabric-agent-${VERSION}-linux-x86_64.run"
+            "computefabric/dist/cloud/computefabric-agent-linux-amd64.deb"
+            "computefabric/dist/cloud/computefabric-agent_${VERSION}_amd64.deb"
+            "computefabric/dist/cloud/computefabric_cloud-${VERSION}-py3-none-any.whl"
+            "computefabric/dist/cloud/computefabric-cloud-latest.tar.gz"
+            "computefabric/dist/cloud/computefabric-agent-npm.tgz"
+            "computefabric/dist/cloud/computefabric-agent-${VERSION}.tgz"
+            "computefabric/dist/cloud/SHA256SUMS-cloud.txt"
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Uploading Cloud Agent packages to existing release $TAG..."
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            echo "Creating new GitHub Release $TAG..."
+            gh release create "$TAG" "${FILES[@]}" --title "ComputeFabric $TAG" --generate-notes || \
+              gh release upload "$TAG" "${FILES[@]}" --clobber
+          fi

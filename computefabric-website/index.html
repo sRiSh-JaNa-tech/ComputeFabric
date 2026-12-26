@@ -234,17 +234,17 @@ docker compose -f docker-compose.head.yml up --build -d</code></pre>
 
                     <article class="dl-card">
                         <div class="dl-card-head">
-                            <h3>3. Cloud &amp; GPU Worker CLI</h3>
+                            <h3>3. Cloud &amp; GPU Agent Packages</h3>
                         </div>
-                        <p>Install the standalone Python worker on any AWS EC2, GCP, Azure, or university GPU server with watchdog restarts and lifecycle hooks.</p>
+                        <p>Turn any AWS EC2, GCP, Azure, RunPod, or university GPU VM into a nonstop worker in one download — no git clone required.</p>
                         <ul class="dl-reqs">
-                            <li><code>pip install ./computefabric[ml,gpu]</code></li>
-                            <li>Built-in <code>systemd</code> service generator</li>
-                            <li>Auto-reconnects after VM stop/start IP changes</li>
+                            <li>Linux single-file <code>.run</code> &amp; Debian/Ubuntu <code>.deb</code> (zero Python needed)</li>
+                            <li>Python <code>.whl</code> &amp; <code>npx</code> npm CLI auto-detect CUDA PyTorch GPUs</li>
+                            <li>Built-in <code>install-gpu</code> CUDA helper &amp; <code>systemd</code> service</li>
                         </ul>
                         <div class="dl-card-actions">
-                            <a href="/docs#install-cloud-worker" class="btn btn-sm btn-primary">Cloud Setup</a>
-                            <a href="/docs#cloud-hooks" class="btn btn-sm btn-secondary">Lifecycle Hooks</a>
+                            <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/computefabric-agent-linux-x86_64.run" class="btn btn-sm btn-primary">Download Linux Agent (.run)</a>
+                            <a href="/docs#install-cloud-worker" class="btn btn-sm btn-secondary">.deb / pip / npm</a>
                         </div>
                     </article>
                 </div>

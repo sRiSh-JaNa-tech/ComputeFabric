@@ -422,41 +422,108 @@ cf-cloud-worker run --mode client --head-url auto --token "&lt;YOUR_CLUSTER_TOKE
                     Remote cloud VMs run in <strong>server mode</strong> (listening on port <code>8765</code> by default) so your Head computer can connect outbound to them whenever you open ComputeFabric.
                 </p>
 
-                <h3>Step 1: Install the Worker Package on the Cloud VM</h3>
-                <div class="code-block">
-                    <div class="code-block-header">
-                        <span>SSH into your Cloud VM</span>
-                        <button type="button" class="copy-btn" data-copy-target="cmd-cloud-install">Copy</button>
+                <h3>Step 1: Download &amp; Run the Cloud Agent (Choose Your Package)</h3>
+                <p>No <code>git clone</code> needed — pick the package format that best matches your cloud VM or GPU environment:</p>
+
+                <div class="os-tabs" data-tab-group>
+                    <div class="os-tab-bar" role="tablist">
+                        <button type="button" class="os-tab-btn active" role="tab" aria-selected="true" data-tab-btn="cloud-run">Linux .run (Any Distro)</button>
+                        <button type="button" class="os-tab-btn" role="tab" aria-selected="false" data-tab-btn="cloud-deb">Ubuntu / Debian (.deb)</button>
+                        <button type="button" class="os-tab-btn" role="tab" aria-selected="false" data-tab-btn="cloud-whl">Python Wheel (CUDA/Conda)</button>
+                        <button type="button" class="os-tab-btn" role="tab" aria-selected="false" data-tab-btn="cloud-npm">npm / npx CLI</button>
                     </div>
-                    <pre><code id="cmd-cloud-install">git clone https://github.com/sRiSh-JaNa-tech/ComputeFabric.git
 
-# Choose the extras you need: base, [ml], [gpu], or [ml,gpu]
-pip install "./ComputeFabric/computefabric[ml,gpu]"
+                    <div class="os-tab-panel active" data-tab-panel="cloud-run">
+                        <p style="margin-bottom:0.6rem;"><strong>Zero prerequisites (bundles Python 3.11 + NVIDIA GPU telemetry):</strong> works on Ubuntu, Amazon Linux, RHEL, Rocky, and Fedora without root or Python.</p>
+                        <div class="code-block">
+                            <div class="code-block-header">
+                                <span>Linux x86_64 Single-File Installer &amp; Runner</span>
+                                <button type="button" class="copy-btn" data-copy-target="cmd-cloud-run-pkg">Copy</button>
+                            </div>
+                            <pre><code id="cmd-cloud-run-pkg">curl -fLO https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/computefabric-agent-linux-x86_64.run
+chmod +x computefabric-agent-linux-x86_64.run
 
-# Verify CPU, RAM, NVIDIA GPUs, and Python packages
-cf-cloud-worker doctor</code></pre>
+# Download &amp; start immediately (auto-enables GPU pinning if NVIDIA GPUs are present)
+./computefabric-agent-linux-x86_64.run --token "&lt;YOUR_CLUSTER_TOKEN&gt;" --name "aws-gpu-01"
+
+# Fresh GPU VM without PyTorch? Auto-install matching CUDA PyTorch and start:
+./computefabric-agent-linux-x86_64.run --install-gpu --token "&lt;YOUR_CLUSTER_TOKEN&gt;" --name "aws-gpu-01"
+
+# Or install as a persistent systemd service that survives VM reboots:
+sudo ./computefabric-agent-linux-x86_64.run --install-service --token "&lt;YOUR_CLUSTER_TOKEN&gt;" --name "aws-gpu-01"</code></pre>
+                        </div>
+                    </div>
+
+                    <div class="os-tab-panel" data-tab-panel="cloud-deb">
+                        <p style="margin-bottom:0.6rem;">Self-contained Debian/Ubuntu package installed under <code>/opt/computefabric-agent</code> with zero host Python PEP 668 conflicts and a ready-to-enable <code>systemd</code> unit.</p>
+                        <div class="code-block">
+                            <div class="code-block-header">
+                                <span>Ubuntu / Debian (amd64)</span>
+                                <button type="button" class="copy-btn" data-copy-target="cmd-cloud-deb-pkg">Copy</button>
+                            </div>
+                            <pre><code id="cmd-cloud-deb-pkg">curl -fLO https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/computefabric-agent-linux-amd64.deb
+sudo dpkg -i computefabric-agent-linux-amd64.deb
+
+# Inspect CPU, RAM, NVIDIA GPUs &amp; CUDA driver
+cf-cloud-worker doctor
+
+# Optional: auto-install CUDA PyTorch matching your NVIDIA driver
+sudo cf-cloud-worker install-gpu
+
+# Start immediately (or configure /etc/computefabric/agent.env for systemd)
+cf-cloud-worker run --mode server --listen-port 8765 --token "&lt;YOUR_CLUSTER_TOKEN&gt;" --name "aws-gpu-01" --gpu-per-task</code></pre>
+                        </div>
+                    </div>
+
+                    <div class="os-tab-panel" data-tab-panel="cloud-whl">
+                        <p style="margin-bottom:0.6rem;"><strong>Best for pre-configured GPU images</strong> (AWS Deep Learning AMI, RunPod, Vast.ai, Lambda Labs, Conda PyTorch) — installs directly into your existing CUDA PyTorch environment.</p>
+                        <div class="code-block">
+                            <div class="code-block-header">
+                                <span>Existing Conda / PyTorch / CUDA Environment</span>
+                                <button type="button" class="copy-btn" data-copy-target="cmd-cloud-whl-pkg">Copy</button>
+                            </div>
+                            <pre><code id="cmd-cloud-whl-pkg"># Install directly from GitHub Releases (no git clone required)
+pip install https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/computefabric-cloud-latest.tar.gz nvidia-ml-py
+
+# Verify GPU &amp; CUDA PyTorch readiness
+cf-cloud-worker doctor
+
+# Start supervised GPU worker
+cf-cloud-worker run --mode server --listen-port 8765 --token "&lt;YOUR_CLUSTER_TOKEN&gt;" --name "aws-gpu-01" --gpu-per-task</code></pre>
+                        </div>
+                    </div>
+
+                    <div class="os-tab-panel" data-tab-panel="cloud-npm">
+                        <p style="margin-bottom:0.6rem;">One-line Node.js CLI — automatically detects active Conda/PyTorch CUDA environments (or fetches the self-contained Linux agent if Python is missing) and auto-enables GPU pinning.</p>
+                        <div class="code-block">
+                            <div class="code-block-header">
+                                <span>npx / npm (Linux, macOS &amp; Windows)</span>
+                                <button type="button" class="copy-btn" data-copy-target="cmd-cloud-npm-pkg">Copy</button>
+                            </div>
+                            <pre><code id="cmd-cloud-npm-pkg"># Run directly with npx
+npx https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/computefabric-agent-npm.tgz \
+  run --mode server --listen-port 8765 --token "&lt;YOUR_CLUSTER_TOKEN&gt;" --name "aws-gpu-01"
+
+# Or install globally
+npm install -g https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/computefabric-agent-npm.tgz
+computefabric-agent doctor
+computefabric-agent install-gpu   # optional: auto-install CUDA PyTorch</code></pre>
+                        </div>
+                    </div>
                 </div>
 
-                <h3>Step 2: Start the Supervised Worker (or Install as a Linux Service)</h3>
+                <h3>Step 2: Optional — Run as a Persistent Linux Service (systemd)</h3>
                 <div class="code-block">
                     <div class="code-block-header">
-                        <span>Run Foreground or Install systemd Service</span>
+                        <span>Install systemd Service (survives VM reboots &amp; preserves CUDA PATH)</span>
                         <button type="button" class="copy-btn" data-copy-target="cmd-cloud-run">Copy</button>
                     </div>
-                    <pre><code id="cmd-cloud-run"># Run immediately with automatic crash-recovery watchdog
-cf-cloud-worker run \
+                    <pre><code id="cmd-cloud-run">sudo cf-cloud-worker systemd \
   --mode server \
   --listen-port 8765 \
-  --token "your-cluster-token" \
+  --token "&lt;YOUR_CLUSTER_TOKEN&gt;" \
   --name "aws-gpu-01" \
-  --gpu-per-task
-
-# OR install as a permanent Linux systemd service that survives VM reboots
-sudo cf-cloud-worker systemd \
-  --mode server \
-  --listen-port 8765 \
-  --token "your-cluster-token" \
-  --name "aws-gpu-01" \
+  --gpu-per-task \
   --install
 sudo systemctl daemon-reload
 sudo systemctl enable --now computefabric-worker</code></pre>
