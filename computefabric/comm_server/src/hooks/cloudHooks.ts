@@ -145,6 +145,7 @@ export function sanitizeHooksInput(raw: any): CloudNodeHooks {
 
 export function hasActiveHooks(hooks?: CloudNodeHooks | null): boolean {
   if (!hooks) return false;
+  if (hooks.provider === 'none') return false;
   if (hooks.provider === 'aws-ec2' && Boolean(hooks.instanceId)) return true;
   if (hooks.provider === 'custom' && Boolean(hooks.resolveCmd || hooks.preConnectCmd)) return true;
   return Boolean(hooks.resolveCmd || hooks.preConnectCmd);

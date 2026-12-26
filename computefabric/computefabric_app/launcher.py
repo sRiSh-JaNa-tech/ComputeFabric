@@ -110,9 +110,25 @@ def get_default_workspace_dir() -> str:
 
 
 def is_port_free(port: int) -> bool:
+    # First check if anything is actively accepting connections on loopback
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.15)
+        if probe.connect_ex(("127.0.0.1", port)) == 0:
+            return False
+
     for host in ("127.0.0.1", "0.0.0.0"):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if os.name == "nt":
+                # On Windows, SO_REUSEADDR allows binding over an actively listening port;
+                # use SO_EXCLUSIVEADDRUSE instead to reliably detect occupied ports.
+                excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                if excl is not None:
+                    try:
+                        s.setsockopt(socket.SOL_SOCKET, excl, 1)
+                    except OSError:
+                        pass
+            else:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 s.bind((host, port))
             except OSError:
@@ -385,12 +401,17 @@ def start_app(
     """Start local CommServer + Notebook Engine if not running, and open Chrome."""
     data_dir = os.path.realpath(data_dir) if data_dir else get_app_data_dir()
     os.makedirs(data_dir, exist_ok=True)
+    lan_enabled = bool(allow_lan or os.getenv("CF_ALLOW_LAN", "false").strip().lower() == "true")
     existing = get_running_instance(data_dir)
     if existing:
-        launch_url = existing.get("loginUrl") or existing["url"]
-        if open_browser:
-            open_in_chrome(launch_url, app_window=app_window)
-        return {**existing, "reused": True}
+        if bool(existing.get("lanEnabled")) == lan_enabled:
+            launch_url = existing.get("loginUrl") or existing["url"]
+            if open_browser:
+                open_in_chrome(launch_url, app_window=app_window)
+            return {**existing, "reused": True}
+        # Requested LAN mode differs from the running instance; restart cleanly to apply it
+        stop_app(data_dir)
+        time.sleep(0.35)
 
     repo_root = get_repo_root()
     comm_entry = _ensure_comm_server_built(repo_root)
@@ -424,7 +445,6 @@ def start_app(
 
     token = _load_or_create_cluster_token(data_dir)
     nb_token = os.getenv("CF_NOTEBOOK_TOKEN", "").strip() or secrets.token_urlsafe(32)
-    lan_enabled = bool(allow_lan or os.getenv("CF_ALLOW_LAN", "false").strip().lower() == "true")
     db_path = os.path.join(data_dir, "computefabric.db")
     runtime_file = get_runtime_file(data_dir)
 
@@ -558,31 +578,37 @@ def stop_app(data_dir: str = None) -> dict:
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(
-        prog="computefabric",
-        description="ComputeFabric Local Notebook Application Launcher",
-    )
-    sub = parser.add_subparsers(dest="command")
-
-    p_start = sub.add_parser("start", help="Start ComputeFabric and open in Chrome")
-    p_start.add_argument("--port", type=int, default=None, help=f"Preferred public port (default: {DEFAULT_PUBLIC_PORT})")
-    p_start.add_argument("--workspace", type=str, default=None, help="Workspace folder path")
-    p_start.add_argument("--app-window", action="store_true", help="Open Chrome in frameless app window mode")
-    p_start.add_argument("--no-browser", action="store_true", help="Start servers without opening Chrome")
-    p_start.add_argument("--lan", action="store_true", help="Bind gateway to 0.0.0.0 and enable LAN worker discovery")
-    p_start.add_argument("--foreground", action="store_true", help="Keep launcher alive until interrupted or stopped")
-
-    sub.add_parser("stop", help="Stop running ComputeFabric servers")
-    sub.add_parser("status", help="Show running ComputeFabric application status")
-
-    p_icon = sub.add_parser("install-icon", help="Create Desktop and Start Menu shortcuts")
-    p_icon.add_argument("--app-window", action="store_true", help="Shortcut opens Chrome in app-window mode")
-    sub.add_parser("uninstall-icon", help="Remove Desktop and Start Menu shortcuts")
-
-    args = parser.parse_args(argv)
-    cmd = args.command or "start"
+    # Guard against AttributeError in argparse/print when launched under pythonw.exe (sys.stdout/stderr are None)
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
     try:
+        parser = argparse.ArgumentParser(
+            prog="computefabric",
+            description="ComputeFabric Local Notebook Application Launcher",
+        )
+        sub = parser.add_subparsers(dest="command")
+
+        p_start = sub.add_parser("start", help="Start ComputeFabric and open in Chrome")
+        p_start.add_argument("--port", type=int, default=None, help=f"Preferred public port (default: {DEFAULT_PUBLIC_PORT})")
+        p_start.add_argument("--workspace", type=str, default=None, help="Workspace folder path")
+        p_start.add_argument("--app-window", action="store_true", help="Open Chrome in frameless app window mode")
+        p_start.add_argument("--no-browser", action="store_true", help="Start servers without opening Chrome")
+        p_start.add_argument("--lan", action="store_true", help="Bind gateway to 0.0.0.0 and enable LAN worker discovery")
+        p_start.add_argument("--foreground", action="store_true", help="Keep launcher alive until interrupted or stopped")
+
+        sub.add_parser("stop", help="Stop running ComputeFabric servers")
+        sub.add_parser("status", help="Show running ComputeFabric application status")
+
+        p_icon = sub.add_parser("install-icon", help="Create Desktop and Start Menu shortcuts")
+        p_icon.add_argument("--app-window", action="store_true", help="Shortcut opens Chrome in app-window mode")
+        sub.add_parser("uninstall-icon", help="Remove Desktop and Start Menu shortcuts")
+
+        args = parser.parse_args(argv)
+        cmd = args.command or "start"
+
         if cmd == "start":
             port = getattr(args, "port", None)
             ws = getattr(args, "workspace", None)

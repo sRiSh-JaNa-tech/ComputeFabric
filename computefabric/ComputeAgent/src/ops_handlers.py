@@ -377,6 +377,10 @@ def handle_ssm_run(payload: dict) -> dict:
         "timeout": timeout_sec,
         "env": {**os.environ, "PYTHONUNBUFFERED": "1"},
     }
+    # Strip sensitive Head cluster token from child shell environment
+    child_env = os.environ.copy()
+    child_env.pop("CF_CLUSTER_TOKEN", None)
+    popen_kwargs["env"] = child_env
     if os.name == "nt":
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -427,11 +431,12 @@ def handle_ssm_action(payload: dict, trigger_restart_cb=None, started_at: float 
         try:
             for entry in os.scandir(tmp_dir):
                 name = entry.name
-                if not (name.startswith("tmp") or name.startswith("cf_") or name.startswith("pip-") or name.endswith(".tmp")):
+                # Only prune ComputeFabric-owned temp entries (never arbitrary host tmp* files)
+                if not (name.startswith("cf_") or name.startswith("computefabric_")):
                     continue
                 try:
                     st = entry.stat(follow_symlinks=False)
-                    if (now - st.st_mtime) < 30:
+                    if (now - st.st_mtime) < 3600:
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         size = sum(

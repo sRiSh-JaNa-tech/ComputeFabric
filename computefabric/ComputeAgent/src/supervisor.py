@@ -36,18 +36,74 @@ def _build_worker_cmd() -> list[str]:
     return [sys.executable, agent_path]
 
 
+def _load_or_create_persistent_node_id(node_name: str) -> str:
+    safe_name = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in (node_name or "worker"))[:48] or "worker"
+    state_dir = os.path.join(os.path.expanduser("~"), ".computefabric")
+    id_file = os.path.join(state_dir, f"node_id_{safe_name}")
+    try:
+        if os.path.isfile(id_file):
+            with open(id_file, "r", encoding="utf-8") as fh:
+                existing = fh.read().strip()
+            if existing:
+                return existing
+    except OSError:
+        pass
+    suffix = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(6))
+    new_id = f"{safe_name}-{suffix}"
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+        with open(id_file, "w", encoding="utf-8") as fh:
+            fh.write(new_id + "\n")
+    except OSError:
+        pass
+    return new_id
+
+
 def _terminate_proc(proc: subprocess.Popen):
-    if proc.poll() is not None:
+    """Terminate the worker process AND all descendant subprocesses (e.g. ProcessPoolExecutor)."""
+    if proc is None:
         return
     try:
-        proc.terminate()
-        proc.wait(timeout=5)
-    except Exception:
+        import psutil
+
         try:
-            proc.kill()
-            proc.wait(timeout=3)
+            parent = psutil.Process(proc.pid)
+            children = parent.children(recursive=True)
+        except psutil.NoSuchProcess:
+            children = []
+            parent = None
+
+        for child in children:
+            try:
+                child.terminate()
+            except Exception:
+                pass
+        if parent is not None:
+            try:
+                parent.terminate()
+            except Exception:
+                pass
+        targets = [p for p in ([parent] + children) if p is not None]
+        if targets:
+            _, alive = psutil.wait_procs(targets, timeout=5.0)
+            for p in alive:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
         except Exception:
-            pass
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
 
 
 def run_supervisor(extra_env: dict | None = None) -> int:
@@ -55,25 +111,25 @@ def run_supervisor(extra_env: dict | None = None) -> int:
     env = os.environ.copy()
     if extra_env:
         env.update({k: str(v) for k, v in extra_env.items() if v is not None})
+    env["CF_SUPERVISED"] = "1"
 
-    # Pin a stable CF_NODE_ID across hot-restarts (exit 43) and crash recoveries
+    # Pin a stable persistent CF_NODE_ID across hot-restarts (exit 43), crashes, and reboots
     if not env.get("CF_NODE_ID"):
         node_name = env.get("CF_NODE_NAME") or socket.gethostname() or "worker"
-        suffix = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(6))
-        env["CF_NODE_ID"] = f"{node_name}-{suffix}"
+        env["CF_NODE_ID"] = _load_or_create_persistent_node_id(node_name)
 
     health_port = int(env.get("PORT", "5000"))
     backoff_s = 1
     restarts = 0
     stop_requested = False
+    received_signal = None
     active_proc: subprocess.Popen | None = None
 
     def _on_signal(signum, _frame):
-        nonlocal stop_requested
+        # Strictly reentrancy-safe: set flag only; perform logging & cleanup on the main loop
+        nonlocal stop_requested, received_signal
         stop_requested = True
-        _log(f"Received signal {signum}; shutting down worker...")
-        if active_proc is not None:
-            _terminate_proc(active_proc)
+        received_signal = signum
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
@@ -85,10 +141,13 @@ def run_supervisor(extra_env: dict | None = None) -> int:
             f"Starting worker (mode={env.get('CF_AGENT_MODE', 'client')}, "
             f"health_port={health_port}, restarts={restarts})..."
         )
-        active_proc = subprocess.Popen(cmd, env=env)
+        popen_kwargs = {}
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        active_proc = subprocess.Popen(cmd, env=env, **popen_kwargs)
 
         missed_health = 0
-        grace_until = started_at + 15.0
+        grace_until = started_at + 25.0
         killed_for_hang = False
 
         while not stop_requested:
@@ -107,8 +166,8 @@ def run_supervisor(extra_env: dict | None = None) -> int:
             if time.time() < grace_until:
                 continue
 
-            health = _check_health(health_port)
-            if health is not None:
+            health = _check_health(health_port, timeout=5.0)
+            if health is not None and (not health.get("node_id") or health.get("node_id") == env["CF_NODE_ID"]):
                 missed_health = 0
                 if (time.time() - started_at) > 60.0 and backoff_s > 1:
                     backoff_s = 1
@@ -116,14 +175,16 @@ def run_supervisor(extra_env: dict | None = None) -> int:
                     _log("Worker reported eviction by Head; waiting for exit...")
             else:
                 missed_health += 1
-                _log(f"Health check missed ({missed_health}/3) on :{health_port}")
-                if missed_health >= 3:
-                    _log("Worker unresponsive; self-healing by restarting process...")
+                _log(f"Health check missed ({missed_health}/6) on :{health_port}")
+                if missed_health >= 6:
+                    _log("Worker unresponsive; self-healing by restarting process tree...")
                     killed_for_hang = True
                     _terminate_proc(active_proc)
                     break
 
         if stop_requested:
+            _log(f"Received signal {received_signal}; shutting down worker process tree...")
+            _terminate_proc(active_proc)
             return 0
 
         rc = active_proc.returncode

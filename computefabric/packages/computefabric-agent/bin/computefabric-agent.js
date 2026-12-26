@@ -15,6 +15,7 @@
  *   5. Managed Python 3.10+ venv (~/.computefabric-agent/venv) on macOS / Windows / ARM64
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
 const https = require('https');
 const http = require('http');
@@ -25,12 +26,15 @@ const { spawn, spawnSync } = require('child_process');
 const PKG = require('../package.json');
 const DEFAULT_RELEASE_BASE =
   process.env.CF_RELEASE_BASE_URL ||
-  'https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download';
+  `https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/download/v${PKG.version}`;
 
+const IS_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
 const AGENT_HOME =
   process.env.CF_AGENT_HOME ||
   (process.platform === 'linux'
-    ? path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'computefabric-agent')
+    ? IS_ROOT
+      ? '/opt/computefabric-agent'
+      : path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'computefabric-agent')
     : path.join(os.homedir(), '.computefabric-agent'));
 
 function printHelp() {
@@ -71,16 +75,15 @@ function augmentGpuEnv(baseEnv) {
       }
       env.PATH = parts.join(':');
     }
-    const extraLibs = [
-      '/usr/local/nvidia/lib64',
-      '/usr/local/cuda/lib64',
-      '/usr/local/cuda/targets/x86_64-linux/lib',
-    ].filter((d) => fs.existsSync(d));
-    if (extraLibs.length) {
-      const parts = (env.LD_LIBRARY_PATH || '').split(':').filter(Boolean);
-      for (const d of extraLibs.reverse()) {
-        if (!parts.includes(d)) parts.unshift(d);
-      }
+    // Prepend NVIDIA driver libs, append CUDA toolkit libs so PyTorch wheels' bundled CUDA isn't shadowed
+    const parts = (env.LD_LIBRARY_PATH || '').split(':').filter(Boolean);
+    if (fs.existsSync('/usr/local/nvidia/lib64') && !parts.includes('/usr/local/nvidia/lib64')) {
+      parts.unshift('/usr/local/nvidia/lib64');
+    }
+    for (const d of ['/usr/local/cuda/lib64', '/usr/local/cuda/targets/x86_64-linux/lib']) {
+      if (fs.existsSync(d) && !parts.includes(d)) parts.push(d);
+    }
+    if (parts.length) {
       env.LD_LIBRARY_PATH = parts.join(':');
     }
   }
@@ -101,33 +104,56 @@ function hasNvidiaGpu(env) {
   return false;
 }
 
-function probePython(pyBin, env) {
+function probePython(pyBin, env, checkTorchCuda = true) {
   if (!pyBin) return null;
-  const code =
-    'import json, sys; ' +
+  // Stage 1: fast version & computefabric_cloud check (3s timeout)
+  const fastCode =
+    'import json, os, sys, sysconfig; ' +
     'ok = sys.version_info >= (3, 10); ' +
     'has_cf = False\n' +
     'try:\n import computefabric_cloud; has_cf = True\n' +
     'except Exception: pass\n' +
-    'torch_cuda = False\n' +
-    'try:\n import torch; torch_cuda = bool(torch.cuda.is_available())\n' +
-    'except Exception: pass\n' +
-    'print(json.dumps({"exe": sys.executable, "ok": ok, "has_cf": has_cf, "torch_cuda": torch_cuda}))';
+    'pep668 = os.path.isfile(os.path.join(sysconfig.get_path("stdlib") or "", "EXTERNALLY-MANAGED"))\n' +
+    'print(json.dumps({"exe": sys.executable, "ok": ok, "has_cf": has_cf, "pep668": pep668}))';
 
-  const res = spawnSync(pyBin, ['-c', code], { env, encoding: 'utf8', timeout: 8000 });
-  if (res.status !== 0 || !res.stdout) return null;
+  const fastRes = spawnSync(pyBin, ['-c', fastCode], { env, encoding: 'utf8', timeout: 4000 });
+  if (fastRes.status !== 0 || !fastRes.stdout) return null;
+  let info;
   try {
-    const info = JSON.parse(res.stdout.trim().split(/\r?\n/).pop());
-    return info.ok ? info : null;
+    info = JSON.parse(fastRes.stdout.trim().split(/\r?\n/).pop());
   } catch {
     return null;
   }
+  if (!info.ok) return null;
+  info.torch_cuda = false;
+
+  // Stage 2: generous 30s timeout for cold-start PyTorch + CUDA init on cloud EBS/NFS volumes
+  if (checkTorchCuda) {
+    const gpuRes = spawnSync(
+      info.exe,
+      ['-c', 'import torch; print("1" if torch.cuda.is_available() else "0")'],
+      { env, encoding: 'utf8', timeout: 30000 }
+    );
+    if (gpuRes.status === 0 && String(gpuRes.stdout || '').trim().endsWith('1')) {
+      info.torch_cuda = true;
+    }
+  }
+  return info;
 }
 
 function collectCandidatePythons() {
   const out = [];
+  const seenReal = new Set();
   const add = (p) => {
-    if (p && !out.includes(p)) out.push(p);
+    if (!p) return;
+    let key = p;
+    try {
+      if (fs.existsSync(p)) key = fs.realpathSync(p);
+    } catch {}
+    if (!seenReal.has(key)) {
+      seenReal.add(key);
+      out.push(p);
+    }
   };
   const isWin = process.platform === 'win32';
   const pySub = isWin ? path.join('Scripts', 'python.exe') : path.join('bin', 'python');
@@ -157,12 +183,16 @@ function collectCandidatePythons() {
 
 function downloadFile(url, destPath, redirectsLeft = 6) {
   return new Promise((resolve, reject) => {
-    const mod = url.startsWith('https:') ? https : http;
-    const req = mod.get(url, { headers: { 'User-Agent': `computefabric-agent/${PKG.version}` } }, (res) => {
+    const isHttps = url.startsWith('https:');
+    const mod = isHttps ? https : http;
+    const req = mod.get(url, { headers: { 'User-Agent': `computefabric-agent/${PKG.version}` }, timeout: 30000 }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         if (redirectsLeft <= 0) return reject(new Error(`Too many redirects fetching ${url}`));
         const nextUrl = new URL(res.headers.location, url).toString();
+        if (isHttps && !nextUrl.startsWith('https:')) {
+          return reject(new Error(`Refused insecure HTTPS->HTTP redirect to ${nextUrl}`));
+        }
         return resolve(downloadFile(nextUrl, destPath, redirectsLeft - 1));
       }
       if (res.statusCode !== 200) {
@@ -171,7 +201,16 @@ function downloadFile(url, destPath, redirectsLeft = 6) {
       }
       fs.mkdirSync(path.dirname(destPath), { recursive: true });
       const tmp = `${destPath}.tmp`;
-      const out = fs.createWriteStream(tmp);
+      const out = fs.createWriteStream(tmp, { mode: 0o600 });
+      const fail = (err) => {
+        try {
+          out.close();
+          fs.unlinkSync(tmp);
+        } catch {}
+        reject(err);
+      };
+      res.on('error', fail);
+      out.on('error', fail);
       res.pipe(out);
       out.on('finish', () => {
         out.close(() => {
@@ -179,21 +218,29 @@ function downloadFile(url, destPath, redirectsLeft = 6) {
           resolve(destPath);
         });
       });
-      out.on('error', (err) => {
-        try {
-          fs.unlinkSync(tmp);
-        } catch {}
-        reject(err);
-      });
+    });
+    req.on('timeout', () => {
+      req.destroy(new Error(`Request timed out downloading ${url}`));
     });
     req.on('error', reject);
   });
 }
 
-function ensureAgentInPython(pyExe, env, installGpuPkg) {
+function sha256File(filePath) {
+  const hash = crypto.createHash('sha256');
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest('hex').toLowerCase();
+}
+
+function ensureAgentInPython(pyExe, env, installGpuPkg, isPep668 = false) {
+  if (isPep668) {
+    throw new Error(
+      `${pyExe} is externally managed (PEP 668). Activate a venv/Conda GPU environment or omit --python to use the isolated agent runtime.`
+    );
+  }
   const pkgSpec =
     process.env.CF_CLOUD_PACKAGE_URL ||
-    `${DEFAULT_RELEASE_BASE}/computefabric-cloud-latest.tar.gz`;
+    `${DEFAULT_RELEASE_BASE}/computefabric_cloud-${PKG.version}-py3-none-any.whl`;
   console.error(`[computefabric-agent] Installing computefabric-cloud into ${pyExe}...`);
   const pipArgs = ['-m', 'pip', 'install', '--upgrade', pkgSpec];
   if (installGpuPkg) pipArgs.push('nvidia-ml-py>=12.0');
@@ -204,28 +251,54 @@ function ensureAgentInPython(pyExe, env, installGpuPkg) {
 }
 
 async function ensureStandaloneLinuxAgent(env) {
-  for (const existing of [
-    '/opt/computefabric-agent/bin/cf-cloud-worker',
-    path.join(AGENT_HOME, 'bin', 'cf-cloud-worker'),
-  ]) {
-    if (fs.existsSync(existing)) return existing;
+  for (const root of ['/opt/computefabric-agent', AGENT_HOME]) {
+    const bin = path.join(root, 'bin', 'cf-cloud-worker');
+    const verFile = path.join(root, 'VERSION');
+    if (fs.existsSync(bin)) {
+      const installedVer = fs.existsSync(verFile) ? fs.readFileSync(verFile, 'utf8').trim() : '';
+      if (installedVer === PKG.version || root === '/opt/computefabric-agent') {
+        return bin;
+      }
+    }
   }
 
-  const runUrl = `${DEFAULT_RELEASE_BASE}/computefabric-agent-linux-x86_64.run`;
-  const runPath = path.join(os.tmpdir(), `computefabric-agent-${process.pid}.run`);
-  console.error(`[computefabric-agent] Downloading self-contained Linux x86_64 agent from ${runUrl}...`);
-  await downloadFile(runUrl, runPath);
-  fs.chmodSync(runPath, 0o755);
+  const runName = `computefabric-agent-${PKG.version}-linux-x86_64.run`;
+  const runUrl = `${DEFAULT_RELEASE_BASE}/${runName}`;
+  const sumsUrl = `${DEFAULT_RELEASE_BASE}/SHA256SUMS-cloud.txt`;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cf-agent-dl-'));
+  fs.chmodSync(tmpDir, 0o700);
+  const runPath = path.join(tmpDir, runName);
+  const sumsPath = path.join(tmpDir, 'SHA256SUMS-cloud.txt');
 
-  const installRes = spawnSync(runPath, ['--install-dir', AGENT_HOME, '--install-only'], {
-    env,
-    stdio: 'inherit',
-  });
   try {
-    fs.unlinkSync(runPath);
-  } catch {}
-  if (installRes.status !== 0) {
-    throw new Error(`Standalone Linux agent installation failed (exit code ${installRes.status}).`);
+    console.error(`[computefabric-agent] Downloading ${runUrl}...`);
+    await downloadFile(runUrl, runPath);
+
+    // Cryptographically verify downloaded .run against published SHA256SUMS-cloud.txt
+    if (process.env.CF_SKIP_SHA256 !== 'true') {
+      await downloadFile(sumsUrl, sumsPath);
+      const sumsText = fs.readFileSync(sumsPath, 'utf8');
+      const line = sumsText.split(/\r?\n/).find((l) => l.trim().endsWith(` ${runName}`));
+      if (!line) {
+        throw new Error(`Checksum entry for ${runName} not found in SHA256SUMS-cloud.txt`);
+      }
+      const expected = line.trim().split(/\s+/)[0].toLowerCase();
+      const actual = sha256File(runPath);
+      if (actual !== expected) {
+        throw new Error(`SHA-256 verification failed for ${runName} (expected ${expected}, got ${actual})`);
+      }
+    }
+
+    fs.chmodSync(runPath, 0o755);
+    const installRes = spawnSync(runPath, ['--install-dir', AGENT_HOME, '--install-only'], {
+      env,
+      stdio: 'inherit',
+    });
+    if (installRes.status !== 0) {
+      throw new Error(`Standalone Linux agent installation failed (exit code ${installRes.status}).`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
   return path.join(AGENT_HOME, 'bin', 'cf-cloud-worker');
 }
@@ -237,35 +310,52 @@ function ensureManagedVenv(basePy, env, gpuDetected) {
     ? path.join(venvDir, 'Scripts', 'python.exe')
     : path.join(venvDir, 'bin', 'python');
 
-  if (!fs.existsSync(venvPy)) {
+  const pipCheck = fs.existsSync(venvPy)
+    ? spawnSync(venvPy, ['-m', 'pip', '--version'], { env, stdio: 'pipe', timeout: 5000 })
+    : { status: 1 };
+
+  if (!fs.existsSync(venvPy) || pipCheck.status !== 0) {
+    fs.rmSync(venvDir, { recursive: true, force: true });
     fs.mkdirSync(AGENT_HOME, { recursive: true });
     console.error(`[computefabric-agent] Creating dedicated agent venv at ${venvDir}...`);
     const mk = spawnSync(basePy, ['-m', 'venv', venvDir], { env, stdio: 'inherit' });
     if (mk.status !== 0) {
+      fs.rmSync(venvDir, { recursive: true, force: true });
       throw new Error(`Failed to create Python venv at ${venvDir}`);
     }
   }
 
-  const probe = probePython(venvPy, env);
+  const probe = probePython(venvPy, env, false);
   if (!probe || !probe.has_cf) {
-    ensureAgentInPython(venvPy, env, gpuDetected);
+    ensureAgentInPython(venvPy, env, gpuDetected, false);
   }
   return venvPy;
 }
 
 function runCommandPassthrough(cmd, args, env) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { env, stdio: 'inherit' });
+    child.on('error', reject);
     const forward = (sig) => {
+      if (process.platform === 'win32' && sig === 'SIGINT') return;
       try {
         child.kill(sig);
       } catch {}
     };
-    process.on('SIGINT', () => forward('SIGINT'));
+    if (process.platform !== 'win32' && !process.stdin.isTTY) {
+      process.on('SIGINT', () => forward('SIGINT'));
+    }
     process.on('SIGTERM', () => forward('SIGTERM'));
+    if (process.platform !== 'win32') {
+      process.on('SIGHUP', () => forward('SIGHUP'));
+    }
     child.on('exit', (code, sig) => {
-      if (sig) resolve(128);
-      else resolve(code == null ? 0 : code);
+      if (sig) {
+        const sigNum = (os.constants.signals && os.constants.signals[sig]) || 15;
+        resolve(128 + sigNum);
+      } else {
+        resolve(code == null ? 0 : code);
+      }
     });
   });
 }
@@ -327,12 +417,13 @@ async function main() {
 
   // 1. Explicit --python / CF_USE_PYTHON
   if (explicitPython) {
-    const info = probePython(explicitPython, env);
+    const info = probePython(explicitPython, env, false);
     if (!info) {
       console.error(`[computefabric-agent] Error: Python 3.10+ not usable at ${explicitPython}`);
       return 1;
     }
-    if (!info.has_cf) ensureAgentInPython(info.exe, env, gpuPresent);
+    if (!info.has_cf) ensureAgentInPython(info.exe, env, gpuPresent, info.pep668);
+    env.CF_USE_PYTHON = info.exe;
     return runCommandPassthrough(info.exe, ['-m', 'computefabric_cloud.cli', ...passArgs], env);
   }
 
@@ -341,16 +432,18 @@ async function main() {
     const candidates = collectCandidatePythons();
     let fallbackPy = null;
     for (const c of candidates) {
-      const info = probePython(c, env);
+      const info = probePython(c, env, gpuPresent);
       if (!info) continue;
       if (!fallbackPy) fallbackPy = info;
 
       if (info.torch_cuda) {
         console.error(`[computefabric-agent] Detected CUDA-enabled PyTorch environment: ${info.exe}`);
-        if (!info.has_cf) ensureAgentInPython(info.exe, env, true);
+        if (!info.has_cf) ensureAgentInPython(info.exe, env, true, info.pep668);
+        env.CF_USE_PYTHON = info.exe;
         return runCommandPassthrough(info.exe, ['-m', 'computefabric_cloud.cli', ...passArgs], env);
       }
       if (info.has_cf) {
+        env.CF_USE_PYTHON = info.exe;
         return runCommandPassthrough(info.exe, ['-m', 'computefabric_cloud.cli', ...passArgs], env);
       }
     }
@@ -358,12 +451,14 @@ async function main() {
     // 3. On Linux x86_64, prefer zero-prereq self-contained agent bundle
     if (process.platform === 'linux' && process.arch === 'x64') {
       const bin = await ensureStandaloneLinuxAgent(env);
+      env.CF_SYSTEMD_EXEC_BIN = bin;
       return runCommandPassthrough(bin, passArgs, env);
     }
 
     // 4. On macOS / Windows / ARM64, install into dedicated managed venv
     if (fallbackPy) {
       const venvPy = ensureManagedVenv(fallbackPy.exe, env, gpuPresent);
+      env.CF_USE_PYTHON = venvPy;
       return runCommandPassthrough(venvPy, ['-m', 'computefabric_cloud.cli', ...passArgs], env);
     }
 
@@ -377,6 +472,7 @@ async function main() {
     return 1;
   }
   const bin = await ensureStandaloneLinuxAgent(env);
+  env.CF_SYSTEMD_EXEC_BIN = bin;
   return runCommandPassthrough(bin, passArgs, env);
 }
 

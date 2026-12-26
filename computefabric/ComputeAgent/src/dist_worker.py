@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import hmac
 import io
+import math
 import os
 import sys
 import traceback
@@ -11,8 +12,14 @@ import cloudpickle
 
 
 def _encode_json_safe(val):
-    """Encode common Python return values into JSON-safe structures without pickle."""
-    if val is None or isinstance(val, (bool, int, float, str)):
+    """Encode common Python return values into strict RFC-8259 JSON-safe structures without pickle."""
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val):
+            return {"__cf_type__": "float", "value": "nan"}
+        if math.isinf(val):
+            return {"__cf_type__": "float", "value": "inf" if val > 0 else "-inf"}
         return val
     if isinstance(val, tuple):
         return {"__cf_type__": "tuple", "items": [_encode_json_safe(x) for x in val]}
@@ -27,6 +34,20 @@ def _encode_json_safe(val):
                 raise TypeError("Non-string dict key")
             out[k] = _encode_json_safe(v)
         return out
+    try:
+        import numpy as np
+
+        if isinstance(val, np.ndarray) and val.dtype != object and val.nbytes <= 16 * 1024 * 1024:
+            return {
+                "__cf_type__": "ndarray_bytes",
+                "dtype": str(val.dtype),
+                "shape": list(val.shape),
+                "b64": base64.b64encode(np.ascontiguousarray(val).tobytes()).decode("ascii"),
+            }
+        if isinstance(val, np.generic):
+            return _encode_json_safe(val.item())
+    except Exception:
+        pass
     raise TypeError(f"Unsupported JSON-safe type: {type(val).__name__}")
 
 
@@ -90,9 +111,15 @@ def run_distributed_callable(
     except Exception:
         error_msg = traceback.format_exc()
 
+    stderr_text = stderr_buf.getvalue()
+    output_text = stdout_buf.getvalue()
+    if stderr_text and not error_msg:
+        output_text = f"{output_text}{stderr_text}" if output_text else stderr_text
+
     return {
-        "output": stdout_buf.getvalue(),
-        "error": stderr_buf.getvalue() or error_msg,
+        "output": output_text,
+        "stderr": stderr_text,
+        "error": error_msg,
         "result_json": result_json,
         "result_b64": result_b64,
         "result_sig": result_sig,

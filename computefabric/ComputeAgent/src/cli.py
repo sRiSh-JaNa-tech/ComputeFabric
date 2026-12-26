@@ -1,7 +1,9 @@
 import argparse
 import os
 import platform
+import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -42,18 +44,17 @@ def _augment_gpu_env(env: dict):
                 parts.insert(0, d)
         env["PATH"] = ":".join(parts)
 
-    extra_libs = [
-        d
-        for d in ("/usr/local/nvidia/lib64", "/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib")
-        if os.path.isdir(d)
-    ]
-    if extra_libs:
-        cur_ld = env.get("LD_LIBRARY_PATH") or os.environ.get("LD_LIBRARY_PATH", "")
-        parts = [p for p in cur_ld.split(":") if p]
-        for d in reversed(extra_libs):
-            if d not in parts:
-                parts.insert(0, d)
-        env["LD_LIBRARY_PATH"] = ":".join(parts)
+    # Append CUDA toolkit lib dirs (never prepend over PyTorch wheels' bundled CUDA RUNPATH),
+    # while prepending NVIDIA driver libs (/usr/local/nvidia/lib64) if present.
+    cur_ld = env.get("LD_LIBRARY_PATH") or os.environ.get("LD_LIBRARY_PATH", "")
+    ld_parts = [p for p in cur_ld.split(":") if p]
+    if os.path.isdir("/usr/local/nvidia/lib64") and "/usr/local/nvidia/lib64" not in ld_parts:
+        ld_parts.insert(0, "/usr/local/nvidia/lib64")
+    for d in ("/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib"):
+        if os.path.isdir(d) and d not in ld_parts:
+            ld_parts.append(d)
+    if ld_parts:
+        env["LD_LIBRARY_PATH"] = ":".join(ld_parts)
 
 
 def _select_pytorch_cuda_tag(driver_cuda: str | None) -> str:
@@ -115,7 +116,7 @@ def _cmd_run(args):
         env["CF_ON_DISCONNECT_HOOK"] = args.on_disconnect
     _augment_gpu_env(env)
 
-    if args.no_supervisor:
+    if getattr(args, "no_supervisor", False):
         os.environ.update(env)
         try:
             from .agent import main as agent_main
@@ -128,7 +129,8 @@ def _cmd_run(args):
 
 
 def _cmd_cluster_up(args):
-    if not _require_token(args):
+    tok = _require_token(args)
+    if not tok:
         return 2
     specs = _get_system_info()
     gpus = specs.get("GPU") or []
@@ -136,9 +138,31 @@ def _cmd_cluster_up(args):
         print("[cf-cloud-worker] No NVIDIA GPUs detected; starting single CPU worker.")
         return _cmd_run(args)
 
-    count = len(gpus) if args.gpus == "all" else max(1, min(len(gpus), int(args.gpus)))
+    if str(args.gpus).strip().lower() == "all":
+        count = len(gpus)
+    else:
+        try:
+            count = max(1, min(len(gpus), int(args.gpus)))
+        except ValueError:
+            print(f"[cf-cloud-worker] Invalid --gpus value: {args.gpus!r} (expected 'all' or positive integer)", file=sys.stderr)
+            return 2
+
     base_name = args.name or socket.gethostname()
     procs = []
+    stop_requested = False
+
+    def _on_signal(_signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    if __package__:
+        cli_entry = [sys.executable, "-m", f"{__package__}.cli"]
+    else:
+        cli_entry = [sys.executable, os.path.abspath(__file__)]
+
     print(f"[cf-cloud-worker] Launching {count} supervised GPU worker(s)...")
 
     for idx in range(count):
@@ -148,9 +172,7 @@ def _cmd_cluster_up(args):
         listen_port = args.listen_port + idx
         health_port = args.port + idx
         cmd = [
-            sys.executable,
-            "-m",
-            "computefabric_cloud.cli",
+            *cli_entry,
             "run",
             "--mode",
             args.mode,
@@ -160,8 +182,6 @@ def _cmd_cluster_up(args):
             str(listen_port),
             "--port",
             str(health_port),
-            "--token",
-            args.token,
             "--name",
             worker_name,
             "--max-concurrent",
@@ -170,21 +190,47 @@ def _cmd_cluster_up(args):
         if args.head_url:
             cmd.extend(["--head-url", args.head_url])
         env = os.environ.copy()
+        env["CF_CLUSTER_TOKEN"] = tok  # Pass secret via env, never process argv
         env["CUDA_VISIBLE_DEVICES"] = str(idx)
-        env["CF_NODE_ORIGIN"] = args.origin or "cloud"
-        print(f"  -> {worker_name} | GPU {idx}: {gpu_name} | ws://0.0.0.0:{listen_port} (health :{health_port})")
+        env["CF_GPU_PER_TASK"] = "0"  # Already pinned 1:1 to a single GPU
+        env["CF_NODE_ORIGIN"] = args.origin or ("cloud" if args.mode == "server" else "lan")
+        if env.get("CF_NODE_ID"):
+            env["CF_NODE_ID"] = f"{env['CF_NODE_ID']}-gpu{idx}"
+        if getattr(args, "on_start", ""):
+            env["CF_ON_START_HOOK"] = args.on_start
+        if getattr(args, "on_disconnect", ""):
+            env["CF_ON_DISCONNECT_HOOK"] = args.on_disconnect
+        _augment_gpu_env(env)
+        print(f"  -> {worker_name} | GPU {idx}: {gpu_name} | ws://{args.listen_host}:{listen_port} (health :{health_port})")
         procs.append(subprocess.Popen(cmd, env=env))
 
     try:
-        while True:
+        while not stop_requested:
             alive = [p for p in procs if p.poll() is None]
             if not alive:
-                return 0
-            time.sleep(2)
-    except KeyboardInterrupt:
+                codes = [p.returncode for p in procs]
+                if all(c == 42 for c in codes):
+                    return 42
+                return next((c for c in codes if c not in (0, None)), 0)
+            time.sleep(0.5)
+    finally:
         for p in procs:
-            p.terminate()
-        return 0
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+        deadline = time.time() + 8.0
+        for p in procs:
+            if p.poll() is None:
+                try:
+                    p.wait(timeout=max(0.1, deadline - time.time()))
+                except subprocess.TimeoutExpired:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+    return 0
 
 
 def _cmd_doctor(_args):
@@ -276,25 +322,48 @@ def _cmd_install_gpu(args):
 
 
 def _cmd_systemd(args):
-    if not _require_token(args):
+    tok = _require_token(args)
+    if not tok:
         return 2
-    exec_bin = shutil.which("cf-cloud-worker") or f"{sys.executable} -m computefabric_cloud.cli"
-    mode_flag = f"--mode {args.mode}"
-    port_flag = (
-        f"--listen-host {args.listen_host} --listen-port {args.listen_port}"
-        if args.mode == "server"
-        else f"--head-url {args.head_url}"
-    )
+    # Prefer explicit CF_SYSTEMD_EXEC_BIN or current Python/installed wrapper (never ephemeral npx shims)
+    explicit_exec = os.getenv("CF_SYSTEMD_EXEC_BIN", "").strip()
+    use_py = os.getenv("CF_USE_PYTHON", "").strip()
+    if explicit_exec:
+        exec_bin = shlex.quote(explicit_exec)
+    elif use_py:
+        exec_bin = f"{shlex.quote(use_py)} -m computefabric_cloud.cli"
+    else:
+        found = shutil.which("cf-cloud-worker")
+        if found and "_npx" not in found:
+            exec_bin = shlex.quote(found)
+        else:
+            exec_bin = f"{shlex.quote(sys.executable)} -m computefabric_cloud.cli"
+
+    node_name = (args.name or socket.gethostname()).replace("\n", "").replace("\r", "")
+    mode_flag = f"--mode {shlex.quote(args.mode)}"
+    if args.mode == "server":
+        port_flag = f"--listen-host {shlex.quote(args.listen_host)} --listen-port {int(args.listen_port)}"
+    else:
+        head_url = args.head_url or "auto"
+        port_flag = f"--head-url {shlex.quote(head_url)}"
+
     extra_env = (
         '\nEnvironment="PATH=/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"'
     )
-    if os.path.isdir("/usr/local/cuda/lib64") or os.path.isdir("/usr/local/nvidia/lib64"):
-        extra_env += '\nEnvironment="LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/cuda/lib64"'
+    if use_py:
+        extra_env += f'\nEnvironment="CF_USE_PYTHON={use_py}"'
+    if os.path.isdir("/usr/local/nvidia/lib64"):
+        extra_env += '\nEnvironment="LD_LIBRARY_PATH=/usr/local/nvidia/lib64"'
     if getattr(args, "on_start", ""):
-        extra_env += f'\nEnvironment="CF_ON_START_HOOK={args.on_start}"'
+        clean_hook = args.on_start.replace("\n", " ").replace("\r", " ")
+        extra_env += f'\nEnvironment="CF_ON_START_HOOK={clean_hook}"'
     if getattr(args, "on_disconnect", ""):
-        extra_env += f'\nEnvironment="CF_ON_DISCONNECT_HOOK={args.on_disconnect}"'
+        clean_hook = args.on_disconnect.replace("\n", " ").replace("\r", " ")
+        extra_env += f'\nEnvironment="CF_ON_DISCONNECT_HOOK={clean_hook}"'
+
     gpu_flag = " --gpu-per-task" if getattr(args, "gpu_per_task", False) else ""
+    env_file_path = "/etc/computefabric/worker.env"
+    work_dir = "/var/lib/computefabric-agent" if args.install else os.getcwd()
     unit = f"""[Unit]
 Description=ComputeFabric Nonstop Self-Healing Worker
 After=network-online.target
@@ -302,9 +371,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory={os.getcwd()}
-ExecStart={exec_bin} run {mode_flag} {port_flag} --port {args.port} --token {args.token} --name {args.name or socket.gethostname()}{gpu_flag}
+WorkingDirectory={work_dir}
+EnvironmentFile={env_file_path}
+ExecStart={exec_bin} run {mode_flag} {port_flag} --port {int(args.port)} --name {shlex.quote(node_name)}{gpu_flag}
 Restart=always
+RestartPreventExitStatus=42
 RestartSec=3
 StartLimitIntervalSec=0
 Environment=PYTHONUNBUFFERED=1{extra_env}
@@ -313,10 +384,16 @@ Environment=PYTHONUNBUFFERED=1{extra_env}
 WantedBy=multi-user.target
 """
     if args.install:
+        os.makedirs(work_dir, exist_ok=True)
+        os.makedirs(os.path.dirname(env_file_path), exist_ok=True)
+        with open(env_file_path, "w", encoding="utf-8") as ef:
+            ef.write(f"CF_CLUSTER_TOKEN={tok}\n")
+        if os.name != "nt":
+            os.chmod(env_file_path, 0o600)
         target = "/etc/systemd/system/computefabric-worker.service"
         with open(target, "w", encoding="utf-8") as f:
             f.write(unit)
-        print(f"Wrote {target}")
+        print(f"Wrote {env_file_path} (mode 0600) and {target}")
         print("Enable & start with:")
         print("  sudo systemctl daemon-reload && sudo systemctl enable --now computefabric-worker")
     else:

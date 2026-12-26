@@ -3,9 +3,17 @@ import platform
 import re
 import shutil
 import subprocess
+import threading
+import time
 
 import cpuinfo
 import psutil
+
+_STATIC_CACHE_LOCK = threading.Lock()
+_STATIC_CPU_INFO = None
+_SPECS_CACHE_LOCK = threading.Lock()
+_SPECS_CACHE = {"ts": 0.0, "data": None}
+_SPECS_TTL_SECONDS = 3.0
 
 
 def _read_cgroup_memory():
@@ -55,6 +63,16 @@ def _read_cgroup_cpus():
                 return round(quota / period, 2)
     except Exception:
         pass
+    # cgroups v1 fallback
+    try:
+        with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r", encoding="utf-8") as f:
+            quota = int(f.read().strip())
+        with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r", encoding="utf-8") as f:
+            period = int(f.read().strip())
+        if quota > 0 and period > 0:
+            return round(quota / period, 2)
+    except Exception:
+        pass
     return None
 
 
@@ -94,15 +112,48 @@ def detect_cuda_version():
     return None
 
 
+def _parse_int_mb(raw_val: str) -> int:
+    s = str(raw_val or "").strip()
+    if not s or s.upper() in ("[N/A]", "N/A", "NONE"):
+        return 0
+    try:
+        return int(float(s))
+    except Exception:
+        return 0
+
+
+def _filter_gpus_by_cuda_visible_devices(gpus: list) -> list:
+    """Respect CUDA_VISIBLE_DEVICES so per-GPU cluster-up workers don't over-report all physical GPUs."""
+    cvd = os.getenv("CUDA_VISIBLE_DEVICES")
+    if cvd is None:
+        return gpus
+    raw = cvd.strip()
+    if raw == "" or raw in ("-1", "NoDevFiles"):
+        return []
+    selected = []
+    for token in (t.strip() for t in raw.split(",") if t.strip()):
+        if token.isdigit():
+            idx = int(token)
+            if 0 <= idx < len(gpus):
+                selected.append(gpus[idx])
+        else:
+            # UUID/MIG token match if nvidia-smi returned uuid
+            for g in gpus:
+                if g.get("uuid") and token in g["uuid"]:
+                    selected.append(g)
+                    break
+    return selected
+
+
 def _detect_gpus():
-    """Detect NVIDIA GPUs via nvidia-smi (with pynvml fallback); returns [] on CPU-only machines."""
+    """Detect NVIDIA GPUs via nvidia-smi (with pynvml fallback), respecting CUDA_VISIBLE_DEVICES."""
     smi = _find_nvidia_smi()
     if smi:
         try:
             output = subprocess.check_output(
                 [
                     smi,
-                    "--query-gpu=name,memory.total,memory.free",
+                    "--query-gpu=name,memory.total,memory.free,uuid",
                     "--format=csv,noheader,nounits",
                 ],
                 stderr=subprocess.DEVNULL,
@@ -115,12 +166,13 @@ def _detect_gpus():
                     gpus.append(
                         {
                             "name": parts[0],
-                            "memoryTotalMB": int(float(parts[1])),
-                            "memoryFreeMB": int(float(parts[2])),
+                            "memoryTotalMB": _parse_int_mb(parts[1]),
+                            "memoryFreeMB": _parse_int_mb(parts[2]),
+                            **({"uuid": parts[3]} if len(parts) >= 4 else {}),
                         }
                     )
             if gpus:
-                return gpus
+                return _filter_gpus_by_cuda_visible_devices(gpus)
         except Exception:
             pass
 
@@ -145,7 +197,7 @@ def _detect_gpus():
                         "memoryFreeMB": int(mem.free // (1024 * 1024)),
                     }
                 )
-            return gpus
+            return _filter_gpus_by_cuda_visible_devices(gpus)
         finally:
             pynvml.nvmlShutdown()
     except Exception:
@@ -154,7 +206,7 @@ def _detect_gpus():
 
 def _get_storage_info():
     """Return primary workspace/root storage usage without duplicate container bind mounts."""
-    if platform.system() != "Windows":
+    if os.path.exists("/.dockerenv"):
         target = "/workspace" if os.path.exists("/workspace") else "/"
         try:
             usage = psutil.disk_usage(target)
@@ -196,11 +248,28 @@ def _get_storage_info():
     return disk_data
 
 
-def get_system_info():
-    """Gather CPU, RAM, Storage, OS, and GPU telemetry for cluster scheduling."""
+def _get_cached_cpu_info():
+    global _STATIC_CPU_INFO
+    with _STATIC_CACHE_LOCK:
+        if _STATIC_CPU_INFO is None:
+            try:
+                _STATIC_CPU_INFO = cpuinfo.get_cpu_info() or {}
+            except Exception:
+                _STATIC_CPU_INFO = {}
+        return _STATIC_CPU_INFO
+
+
+def get_system_info(force_refresh: bool = False):
+    """Gather CPU, RAM, Storage, OS, and GPU telemetry (cached with a short TTL)."""
+    now = time.monotonic()
+    if not force_refresh:
+        with _SPECS_CACHE_LOCK:
+            if _SPECS_CACHE["data"] is not None and (now - _SPECS_CACHE["ts"]) < _SPECS_TTL_SECONDS:
+                return _SPECS_CACHE["data"]
+
     try:
-        cpu_info = cpuinfo.get_cpu_info()
-        cpu_percent = psutil.cpu_percent(interval=0.05)
+        cpu_info = _get_cached_cpu_info()
+        cpu_percent = psutil.cpu_percent(interval=None)
         logical_cores = psutil.cpu_count(logical=True) or 1
         physical_cores = psutil.cpu_count(logical=False) or 1
         cgroup_cpus = _read_cgroup_cpus()
@@ -289,7 +358,7 @@ def get_system_info():
         except Exception:
             pass
 
-        return {
+        result = {
             "CPU": cpu_data,
             "RAM": mem_data,
             "Disk": disk_data,
@@ -298,6 +367,10 @@ def get_system_info():
             "WiFi": wifi_data,
             "Runtime": runtime_data,
         }
+        with _SPECS_CACHE_LOCK:
+            _SPECS_CACHE["ts"] = time.monotonic()
+            _SPECS_CACHE["data"] = result
+        return result
     except Exception as e:
         return {"error": str(e)}
 

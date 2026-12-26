@@ -178,6 +178,12 @@ export function parsePackageSpec(spec: string): {
 }
 
 function checkSingleConstraint(installedVersion: string, op: string, version: string): boolean {
+  // Handle PEP 440 wildcard equality/inequality (e.g. ==1.26.*, !=2.0.*)
+  if ((op === '==' || op === '!=') && version.endsWith('.*')) {
+    const prefix = version.slice(0, -2);
+    const matches = installedVersion === prefix || installedVersion.startsWith(`${prefix}.`);
+    return op === '==' ? matches : !matches;
+  }
   const cmp = compareVersions(installedVersion, version);
   if (op === '==') return cmp === 0;
   if (op === '>=') return cmp >= 0;

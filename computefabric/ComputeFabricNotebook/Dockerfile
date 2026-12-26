@@ -22,7 +22,7 @@ RUN useradd -m -u 10001 cfnb && mkdir -p /workspace && chown -R cfnb:cfnb /app /
 
 COPY --from=builder /opt/venv /opt/venv
 COPY . .
-RUN chown -R cfnb:cfnb /app
+RUN chown -R cfnb:cfnb /app /opt/venv
 
 USER cfnb
 EXPOSE 8000

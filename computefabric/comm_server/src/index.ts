@@ -212,6 +212,11 @@ app.post('/auth/browser-ticket', authMiddleware, (_req: Request, res: Response) 
   res.json({ status: 'success', ticket: issueBrowserTicket(), expiresInSec: 60 });
 });
 
+const WORKER_STALE_MS = Math.max(15000, Number(process.env.CF_WORKER_STALE_MS || 45000));
+const MAX_OFFLINE_NODES = 100;
+const SAFE_IMPORT_LINE_RE =
+  /^(?:import\s+[A-Za-z_][A-Za-z0-9_.]*(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?)*|from\s+[A-Za-z_.][A-Za-z0-9_.]*\s+import\s+(?:\*|[A-Za-z_][A-Za-z0-9_]*(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?)*))$/;
+
 function sendToNode(nodeId: string, message: ITask): boolean {
   const node = nodes[nodeId];
   if (!node) {
@@ -219,8 +224,13 @@ function sendToNode(nodeId: string, message: ITask): boolean {
     return false;
   }
   if (node.ws.readyState === WebSocket.OPEN) {
-    node.ws.send(JSON.stringify(message));
-    return true;
+    try {
+      node.ws.send(JSON.stringify(message));
+      return true;
+    } catch (err) {
+      console.warn(`Failed to send WS message to ${nodeId}:`, err);
+      return false;
+    }
   }
   console.log('Connection not open for:', nodeId);
   return false;
@@ -230,7 +240,11 @@ function broadcastToBrowsers(payload: unknown) {
   const raw = JSON.stringify(payload);
   for (const browser of browsers) {
     if (browser.readyState === WebSocket.OPEN) {
-      browser.send(raw);
+      try {
+        browser.send(raw);
+      } catch {
+        browsers.delete(browser);
+      }
     }
   }
 }
@@ -245,15 +259,48 @@ function getWorkerNodes(
   requireGpu = false,
   includeDraining = false
 ): WorkerNode[] {
+  const now = Date.now();
   return Object.values(nodes).filter(
     (n) =>
       n.role === 'worker' &&
       n.ws.readyState === WebSocket.OPEN &&
+      now - n.lastSeen <= WORKER_STALE_MS &&
       !excludeIds.has(n.nodeId) &&
       (includeDraining || !drainingNodes.has(n.nodeId)) &&
       (!requireGpu || getNodeGpus(n).length > 0)
   );
 }
+
+// Periodic WS ping/pong & stale-worker eviction sweep
+setInterval(() => {
+  const now = Date.now();
+  for (const node of Object.values(nodes)) {
+    if (node.ws.readyState !== WebSocket.OPEN) continue;
+    if (node.role === 'worker' && now - node.lastSeen > WORKER_STALE_MS) {
+      console.warn(`Worker [${node.nodeId}] missed heartbeats for >${WORKER_STALE_MS}ms; terminating stale socket.`);
+      try {
+        node.ws.terminate();
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+    try {
+      node.ws.ping();
+    } catch {
+      // ignore
+    }
+  }
+  // Prune old offline LAN entries to prevent unbounded memory growth
+  const offlineEntries = Object.entries(offlineNodes);
+  if (offlineEntries.length > MAX_OFFLINE_NODES) {
+    offlineEntries
+      .filter(([, v]) => !v.cloudId)
+      .sort((a, b) => a[1].disconnectedAt - b[1].disconnectedAt)
+      .slice(0, offlineEntries.length - MAX_OFFLINE_NODES)
+      .forEach(([k]) => delete offlineNodes[k]);
+  }
+}, 15000).unref();
 
 function dispatchOpsToNode(
   nodeId: string,
@@ -359,20 +406,23 @@ async function waitForNodeReconnect(
 
 function scoreWorker(node: WorkerNode, requireGpu = false): number {
   const active = node.activeTasks.size;
-  const capacityPenalty = active >= node.maxConcurrent ? 10000 : active * 100;
-  const ramFreeGb = (node.specs?.RAM?.free || 0) / (1024 ** 3);
-  const cpuLoad = typeof node.specs?.CPU?.loadPercent === 'number' ? node.specs.CPU.loadPercent : 25;
-  const cores = node.specs?.CPU?.physicalCores || node.specs?.CPU?.cores || 1;
+  const maxConc = Math.max(1, node.maxConcurrent);
+  const loadRatio = active / maxConc;
+  const capacityPenalty = active >= maxConc ? 10000 + active * 200 : loadRatio * 500;
+  const effectiveSpecs = node.liveSpecsResult || node.specs || {};
+  const ramFreeGb = Math.min(256, (effectiveSpecs?.RAM?.free || 0) / (1024 ** 3));
+  const cpuLoad = typeof effectiveSpecs?.CPU?.loadPercent === 'number' ? effectiveSpecs.CPU.loadPercent : 25;
+  const cores = Math.min(128, effectiveSpecs?.CPU?.physicalCores || effectiveSpecs?.CPU?.cores || 1);
   const gpus = getNodeGpus(node);
 
   if (requireGpu) {
     if (gpus.length === 0) return -1e9;
-    const freeVramGb = gpus.reduce((sum, g) => sum + ((g.memoryFreeMB || 0) / 1024), 0);
-    return gpus.length * 50 + freeVramGb * 20 + ramFreeGb * 2 - cpuLoad * 0.05 - capacityPenalty;
+    const freeVramGb = Math.min(256, gpus.reduce((sum, g) => sum + ((g.memoryFreeMB || 0) / 1024), 0));
+    return gpus.length * 40 + freeVramGb * 4 + ramFreeGb * 0.5 - cpuLoad * 0.1 - capacityPenalty;
   }
 
-  // Higher score = better candidate
-  return ramFreeGb * 6 + cores * 3 + gpus.length * 4 - cpuLoad * 0.05 - capacityPenalty;
+  // Higher score = better candidate (normalized load ratio dominates so idle nodes are always preferred)
+  return ramFreeGb * 2 + cores * 2 + gpus.length * 2 - cpuLoad * 0.2 - capacityPenalty;
 }
 
 function selectBestWorker(excludeIds = new Set<string>(), requireGpu = false): WorkerNode | null {
@@ -392,11 +442,16 @@ function dispatchTaskToNode(
   if (!node || node.ws.readyState !== WebSocket.OPEN) {
     return Promise.reject(new Error(`NODE_UNAVAILABLE:${nodeId}`));
   }
+  if (pendingTasks.has(message.taskId)) {
+    return Promise.reject(new Error(`DUPLICATE_TASK_ID:${message.taskId}`));
+  }
 
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingTasks.delete(message.taskId);
       node.activeTasks.delete(message.taskId);
+      // Best-effort interrupt so timed-out tasks do not stay orphaned burning CPU/GPU on the worker
+      sendToNode(nodeId, { type: 'interrupt', taskId: message.taskId, payload: null });
       reject(new Error(`TASK_TIMEOUT:${message.taskId}`));
     }, timeoutMs);
 
@@ -442,8 +497,12 @@ function syncVarsToStoreAndNodes(
   for (const id in nodes) {
     const node = nodes[id];
     if (node && id !== originNodeId && node.ws.readyState === WebSocket.OPEN) {
-      node.ws.send(syncMsg);
-      broadcastCount++;
+      try {
+        node.ws.send(syncMsg);
+        broadcastCount++;
+      } catch (err) {
+        console.warn(`Failed to broadcast var_sync to ${id}:`, err);
+      }
     }
   }
   return broadcastCount;
@@ -630,11 +689,12 @@ async function executeSingleRequest(params: {
       const candidate = selectBestWorker(tried, needsGpu);
       if (!candidate) break;
       tried.add(candidate.nodeId);
+      const wireTaskId = attempt === 0 ? effectiveTaskId : `${effectiveTaskId}-r${attempt}`;
 
       try {
         const result = await dispatchTaskToNode(
           candidate.nodeId,
-          { type, taskId: effectiveTaskId, payload },
+          { type, taskId: wireTaskId, payload },
           effectiveTimeout
         );
         return {
@@ -647,7 +707,8 @@ async function executeSingleRequest(params: {
         };
       } catch (err: any) {
         lastError = err;
-        if (!String(err?.message || '').startsWith('NODE_')) {
+        const msg = String(err?.message || '');
+        if (!msg.startsWith('NODE_') && !msg.startsWith('SEND_FAILED')) {
           break;
         }
       }
@@ -669,8 +730,9 @@ async function executeSingleRequest(params: {
     };
   }
 
-  if (!nodes[nodeId]) {
-    return { statusCode: 404, body: { error: 'Node not found' } };
+  const explicitNode = nodes[nodeId];
+  if (!explicitNode || explicitNode.role !== 'worker') {
+    return { statusCode: 404, body: { error: 'Worker node not found' } };
   }
 
   const result = await dispatchTaskToNode(
@@ -691,19 +753,22 @@ async function executeSingleRequest(params: {
 async function executeBatchRequest(params: {
   batchId?: string;
   tasks: Array<{ taskId?: string; type?: string; payload: any; targetNodeId?: string; requireGpu?: boolean }>;
+  sharedPayload?: Record<string, any>;
   maxRetries?: number;
   timeoutMs?: number;
   requireGpu?: boolean;
 }) {
-  const { batchId, tasks, maxRetries = 2, timeoutMs = 300000, requireGpu = false } = params;
+  const { batchId, tasks, sharedPayload, maxRetries = 2, timeoutMs = 300000, requireGpu = false } = params;
 
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return { statusCode: 400, body: { error: 'tasks array is required and must not be empty' } };
   }
 
   const anyNeedsGpu = Boolean(requireGpu) || tasks.some((t) => Boolean(t.requireGpu) || t.targetNodeId === 'auto-gpu');
-  const workersSnapshot = getWorkerNodes(new Set(), anyNeedsGpu && tasks.every((t) => Boolean(t.requireGpu || requireGpu || t.targetNodeId === 'auto-gpu')));
-  if (workersSnapshot.length === 0) {
+  const allNeedGpu = Boolean(requireGpu) || tasks.every((t) => Boolean(t.requireGpu) || t.targetNodeId === 'auto-gpu');
+  const gpuWorkersSnapshot = anyNeedsGpu ? getWorkerNodes(new Set(), true) : [];
+  const workersSnapshot = getWorkerNodes(new Set(), allNeedGpu);
+  if (workersSnapshot.length === 0 || (anyNeedsGpu && gpuWorkersSnapshot.length === 0)) {
     return {
       statusCode: 503,
       body: {
@@ -714,9 +779,10 @@ async function executeBatchRequest(params: {
     };
   }
 
+  const slotSource = allNeedGpu ? gpuWorkersSnapshot : workersSnapshot;
   const totalSlots = Math.max(
     1,
-    workersSnapshot.reduce((acc, w) => acc + Math.max(1, w.maxConcurrent), 0)
+    slotSource.reduce((acc, w) => acc + Math.max(1, w.maxConcurrent), 0)
   );
 
   const results: any[] = new Array(tasks.length);
@@ -729,12 +795,22 @@ async function executeBatchRequest(params: {
       spec.taskId || `dist-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`;
     const failedNodes = new Set<string>();
     const taskNeedsGpu = Boolean(spec.requireGpu || requireGpu || spec.targetNodeId === 'auto-gpu');
+    const isPinnedTarget = Boolean(spec.targetNodeId && spec.targetNodeId !== 'auto' && spec.targetNodeId !== 'auto-gpu');
+    const mergedPayload =
+      sharedPayload && spec.payload && typeof spec.payload === 'object'
+        ? { ...sharedPayload, ...spec.payload }
+        : spec.payload;
     let lastErr = 'Unknown error';
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       let target: WorkerNode | null = null;
-      if (spec.targetNodeId && spec.targetNodeId !== 'auto' && spec.targetNodeId !== 'auto-gpu' && attempt === 0) {
-        target = nodes[spec.targetNodeId] || null;
+      if (isPinnedTarget) {
+        const pinned = nodes[spec.targetNodeId!];
+        target = pinned && pinned.role === 'worker' && pinned.ws.readyState === WebSocket.OPEN ? pinned : null;
+        if (!target) {
+          lastErr = `Pinned worker unavailable: ${spec.targetNodeId}`;
+          break;
+        }
       } else {
         target = selectBestWorker(failedNodes, taskNeedsGpu);
         if (!target) {
@@ -747,6 +823,7 @@ async function executeBatchRequest(params: {
         break;
       }
 
+      const wireTaskId = attempt === 0 ? taskId : `${taskId}-r${attempt}`;
       broadcastToBrowsers({
         type: 'task_progress',
         batchId,
@@ -766,8 +843,8 @@ async function executeBatchRequest(params: {
           target.nodeId,
           {
             type: spec.type || 'execute',
-            taskId,
-            payload: spec.payload,
+            taskId: wireTaskId,
+            payload: mergedPayload,
           },
           timeoutMs,
           batchId
@@ -808,12 +885,13 @@ async function executeBatchRequest(params: {
       } catch (err: any) {
         lastErr = String(err?.message || err);
         failedNodes.add(target.nodeId);
-        if (!lastErr.startsWith('NODE_') && !lastErr.startsWith('SEND_FAILED')) {
+        if (isPinnedTarget || (!lastErr.startsWith('NODE_') && !lastErr.startsWith('SEND_FAILED'))) {
           break;
         }
       }
     }
 
+    completedCount++;
     results[idx] = {
       taskId,
       index: idx,
@@ -821,6 +899,16 @@ async function executeBatchRequest(params: {
       error: lastErr,
       images: [],
     };
+    broadcastToBrowsers({
+      type: 'task_progress',
+      batchId,
+      taskId,
+      index: idx,
+      completed: completedCount,
+      total: tasks.length,
+      workerCount: workersSnapshot.length,
+      status: 'error',
+    });
   };
 
   const workerCount = Math.min(totalSlots, tasks.length);
@@ -1247,23 +1335,30 @@ function scheduleCloudReconnect(cloudId: string, delayMs?: number) {
 
   const timer = setTimeout(async () => {
     cloudReconnectTimers.delete(cloudId);
-    const latest = store.getCloudNode(cloudId);
-    if (!latest) return;
+    try {
+      const latest = store.getCloudNode(cloudId);
+      if (!latest) return;
 
-    let target = latest;
-    if (hasActiveHooks(latest.hooks)) {
-      const { record: refreshed, hookResult } = await applyCloudHooksAndUpdate(latest, {
-        event: 'reconnect',
-      });
-      target = refreshed;
-      if (hookResult.ran && !hookResult.ok && !target.wsUrl) {
-        scheduleCloudReconnect(cloudId);
-        return;
+      let target = latest;
+      if (hasActiveHooks(latest.hooks)) {
+        const { record: refreshed, hookResult } = await applyCloudHooksAndUpdate(latest, {
+          event: 'reconnect',
+        });
+        target = refreshed;
+        if (hookResult.ran && !hookResult.ok && !target.wsUrl) {
+          scheduleCloudReconnect(cloudId);
+          return;
+        }
       }
-    }
 
-    console.log(`Auto-reconnecting cloud worker [${target.label}] -> ${target.wsUrl} (attempt #${attempt})...`);
-    connectCloudNode(target);
+      console.log(`Auto-reconnecting cloud worker [${target.label}] -> ${target.wsUrl} (attempt #${attempt})...`);
+      connectCloudNode(target);
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      console.error(`Cloud reconnect error for [${cloudId}]: ${msg}`);
+      store.updateCloudNodeState(cloudId, { status: 'error', lastError: msg });
+      scheduleCloudReconnect(cloudId);
+    }
   }, effectiveDelay);
   cloudReconnectTimers.set(cloudId, timer);
 }
@@ -1300,7 +1395,16 @@ function connectCloudNode(record: {
     headers['X-CF-Token'] = record.token;
   }
 
-  const ws = new WebSocket(record.wsUrl, { headers });
+  let ws: WebSocket;
+  try {
+    ws = new WebSocket(record.wsUrl, { headers, handshakeTimeout: 10000 });
+  } catch (err: any) {
+    const msg = String(err?.message || err);
+    console.warn(`Invalid cloud WebSocket URL for [${record.label}]: ${msg}`);
+    store.updateCloudNodeState(record.id, { status: 'error', lastError: msg });
+    scheduleCloudReconnect(record.id);
+    return null;
+  }
   activeCloudSockets.set(record.id, ws);
 
   attachSocketHandlers(ws, parsedHost, {
@@ -1901,15 +2005,39 @@ function attachSocketHandlers(
 ) {
   const origin: 'lan' | 'cloud' = opts.origin || 'lan';
   const expectedToken = opts.expectedToken !== undefined ? opts.expectedToken : CLUSTER_TOKEN;
-  let isSocketAuthenticated = false;
+  let socketRole: 'browser' | 'worker' | 'notebook' | null = null;
+  let boundNodeId: string | null = null;
+  let authTimer: NodeJS.Timeout | null = null;
 
-  const authTimer = setTimeout(() => {
-    if (!isSocketAuthenticated && ws.readyState === WebSocket.OPEN) {
-      ws.close(4008, 'Authentication timeout');
+  const armAuthTimer = () => {
+    if (authTimer) clearTimeout(authTimer);
+    authTimer = setTimeout(() => {
+      if (!socketRole && ws.readyState === WebSocket.OPEN) {
+        ws.close(4008, 'Authentication timeout');
+      }
+    }, 5000);
+  };
+
+  if (ws.readyState === WebSocket.OPEN) {
+    armAuthTimer();
+  } else {
+    ws.once('open', armAuthTimer);
+  }
+
+  // Always attach an error listener so malformed frames, resets, or maxPayload overflows never crash Node
+  ws.on('error', (err) => {
+    console.warn(`WebSocket error (${boundNodeId || remoteIp}):`, String((err as any)?.message || err));
+  });
+
+  ws.on('pong', () => {
+    if (boundNodeId && nodes[boundNodeId]) {
+      nodes[boundNodeId]!.lastSeen = Date.now();
     }
-  }, 5000);
+  });
 
-  ws.on('close', () => clearTimeout(authTimer));
+  ws.on('close', () => {
+    if (authTimer) clearTimeout(authTimer);
+  });
 
   ws.on('message', async (msg) => {
     try {
@@ -1921,8 +2049,10 @@ function attachSocketHandlers(
           ws.close(4001, 'Unauthorized');
           return;
         }
-        isSocketAuthenticated = true;
-        clearTimeout(authTimer);
+        const role: 'worker' | 'notebook' =
+          data.role === 'notebook' || data.nodeId === 'notebook-engine' ? 'notebook' : 'worker';
+        socketRole = role;
+        if (authTimer) clearTimeout(authTimer);
       } else if (data.type === 'register_browser') {
         const ticketOk = consumeBrowserTicket(data.ticket);
         const tokenOk = Boolean(expectedToken && safeTokenEquals(data.token, expectedToken));
@@ -1931,18 +2061,22 @@ function attachSocketHandlers(
           ws.close(4001, 'Unauthorized');
           return;
         }
-        isSocketAuthenticated = true;
-        clearTimeout(authTimer);
-      } else if (!isSocketAuthenticated) {
+        socketRole = 'browser';
+        if (authTimer) clearTimeout(authTimer);
+      } else if (!socketRole) {
         ws.close(4001, 'Unauthorized: register first');
         return;
       }
 
       if (data.type === 'register') {
-        const role: 'worker' | 'notebook' =
-          data.role === 'notebook' || data.nodeId === 'notebook-engine' ? 'notebook' : 'worker';
+        const role: 'worker' | 'notebook' = socketRole === 'notebook' ? 'notebook' : 'worker';
+        const regNodeId = String(data.nodeId || '').trim();
+        if (!regNodeId) {
+          ws.close(4002, 'Invalid nodeId');
+          return;
+        }
 
-        if (role === 'worker' && store.isNodeBlocked(data.nodeId)) {
+        if (role === 'worker' && store.isNodeBlocked(regNodeId)) {
           ws.send(
             JSON.stringify({
               type: 'auth_error',
@@ -1954,11 +2088,24 @@ function attachSocketHandlers(
           return;
         }
 
+        // Cleanly replace any prior socket registered under the same nodeId
+        const prevNode = nodes[regNodeId];
+        if (prevNode && prevNode.ws !== ws) {
+          rejectActiveTasksForNode(regNodeId, 'NODE_REPLACED');
+          rejectPendingOpsForNode(regNodeId, 'NODE_REPLACED');
+          try {
+            prevNode.ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+
+        boundNodeId = regNodeId;
         const nodeOrigin: 'lan' | 'cloud' =
           origin === 'cloud' || data.origin === 'cloud' ? 'cloud' : 'lan';
-        const resolvedName = data.nodeName || opts.defaultLabel || data.nodeId;
+        const resolvedName = data.nodeName || opts.defaultLabel || regNodeId;
 
-        delete offlineNodes[data.nodeId];
+        delete offlineNodes[regNodeId];
         for (const key of Object.keys(offlineNodes)) {
           const entry = offlineNodes[key];
           if (
@@ -1969,9 +2116,9 @@ function attachSocketHandlers(
           }
         }
 
-        nodes[data.nodeId] = {
+        nodes[regNodeId] = {
           ws,
-          nodeId: data.nodeId,
+          nodeId: regNodeId,
           nodeName: resolvedName,
           role,
           origin: nodeOrigin,
@@ -1986,18 +2133,18 @@ function attachSocketHandlers(
         if (opts.cloudId) {
           cloudRetryCounts.delete(opts.cloudId);
           store.updateCloudNodeState(opts.cloudId, {
-            nodeId: data.nodeId,
+            nodeId: regNodeId,
             status: 'connected',
             lastError: null,
           });
         }
 
         console.log(
-          `Node registered [${role}/${nodeOrigin}]: ${data.nodeId} (${nodes[data.nodeId]!.nodeName}) @ ${remoteIp}`
+          `Node registered [${role}/${nodeOrigin}]: ${regNodeId} (${nodes[regNodeId]!.nodeName}) @ ${remoteIp}`
         );
 
         if (role === 'worker') {
-          sendToNode(data.nodeId, {
+          sendToNode(regNodeId, {
             type: 'specs',
             taskId: 'get-specs-on-register',
             payload: null,
@@ -2005,13 +2152,13 @@ function attachSocketHandlers(
           broadcastToBrowsers({
             type: 'cluster_updated',
             reason: 'node_registered',
-            nodeId: data.nodeId,
-            nodeName: nodes[data.nodeId]!.nodeName,
+            nodeId: regNodeId,
+            nodeName: nodes[regNodeId]!.nodeName,
           });
         }
 
         if (globalImports.size > 0) {
-          sendToNode(data.nodeId, {
+          sendToNode(regNodeId, {
             type: 'import_sync',
             taskId: 'initial-sync-' + Date.now(),
             payload: { imports: Array.from(globalImports).join('\n') },
@@ -2019,7 +2166,7 @@ function attachSocketHandlers(
         }
 
         const raw = store.getAllVars();
-        if (Object.keys(raw).length > 0 && nodes[data.nodeId]?.ws?.readyState === WebSocket.OPEN) {
+        if (Object.keys(raw).length > 0 && nodes[regNodeId]?.ws?.readyState === WebSocket.OPEN) {
           const vars: Record<string, any> = {};
           for (const [k, v] of Object.entries(raw)) {
             try {
@@ -2028,23 +2175,36 @@ function attachSocketHandlers(
               vars[k] = v;
             }
           }
-          nodes[data.nodeId]!.ws.send(
-            JSON.stringify({
-              type: 'var_sync',
-              taskId: 'var-sync-initial-' + Date.now(),
-              payload: { vars },
-            })
-          );
+          try {
+            nodes[regNodeId]!.ws.send(
+              JSON.stringify({
+                type: 'var_sync',
+                taskId: 'var-sync-initial-' + Date.now(),
+                payload: { vars },
+              })
+            );
+          } catch {
+            // ignore
+          }
         }
+        return;
       }
 
       if (data.type === 'register_browser') {
         browsers.add(ws);
         console.log('Browser registered for live updates.');
+        return;
       }
 
+      // Browser sockets are strictly read-only subscribers (never allowed control-plane/worker commands)
+      if (socketRole === 'browser') {
+        return;
+      }
+
+      const senderNodeId = boundNodeId || String(data.nodeId || '');
+
       if (data.type === 'heartbeat') {
-        const node = nodes[data.nodeId];
+        const node = nodes[senderNodeId];
         if (node) {
           node.lastSeen = Date.now();
           if (data.specs) {
@@ -2054,8 +2214,9 @@ function attachSocketHandlers(
       }
 
       if (data.type === 'specs_result') {
-        const node = nodes[data.nodeId];
+        const node = nodes[senderNodeId];
         if (node) {
+          node.lastSeen = Date.now();
           node.specs = data.specs;
           if (data.taskId && node.expectedSpecTask === data.taskId) {
             node.liveSpecsResult = data.specs;
@@ -2064,41 +2225,44 @@ function attachSocketHandlers(
       }
 
       if (data.type === 'execute_result') {
-        const node = nodes[data.nodeId];
+        const node = nodes[senderNodeId];
         if (node) {
+          node.lastSeen = Date.now();
           node.activeTasks.delete(data.taskId);
         }
 
         // Sync back variables mutated/created on the worker if provided
         if (data.updatedVars && typeof data.updatedVars === 'object' && Object.keys(data.updatedVars).length > 0) {
           try {
-            syncVarsToStoreAndNodes(data.updatedVars, data.nodeId);
+            syncVarsToStoreAndNodes(data.updatedVars, senderNodeId);
           } catch (err) {
             console.error('Failed to sync worker vars:', err);
           }
         }
 
         const pending = pendingTasks.get(data.taskId);
-        if (pending) {
+        if (pending && pending.nodeId === senderNodeId) {
           clearTimeout(pending.timer);
           pendingTasks.delete(data.taskId);
           pending.resolve({
             output: data.output || '',
             error: data.error || null,
             images: data.images || [],
+            result_json: data.result_json !== undefined ? data.result_json : null,
             result_b64: data.result_b64 || null,
+            result_sig: data.result_sig || null,
             updatedVars: data.updatedVars || null,
           });
         }
       }
 
       if (data.type === 'execute_output') {
-        broadcastToBrowsers(data);
+        broadcastToBrowsers({ ...data, nodeId: senderNodeId });
       }
 
       if (data.type === 'ops_result') {
         const op = pendingOps.get(data.requestId);
-        if (op) {
+        if (op && op.nodeId === senderNodeId) {
           clearTimeout(op.timer);
           pendingOps.delete(data.requestId);
           op.resolve(data.result ?? { ok: true });
@@ -2111,7 +2275,11 @@ function attachSocketHandlers(
         const rpcPayload = data.payload || {};
         const reply = (body: any, statusCode = 200) => {
           if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'cf_rpc_result', requestId, statusCode, body }));
+            try {
+              ws.send(JSON.stringify({ type: 'cf_rpc_result', requestId, statusCode, body }));
+            } catch {
+              // ignore
+            }
           }
         };
 
@@ -2143,20 +2311,25 @@ function attachSocketHandlers(
         })();
       }
 
-      if (data.type === 'broadcast_imports' && data.imports) {
+      // Only the Head Notebook is permitted to broadcast safe import statements (never Worker -> Head RCE)
+      if (data.type === 'broadcast_imports' && data.imports && socketRole === 'notebook') {
         const newImports = String(data.imports)
           .split('\n')
-          .filter((i: string) => i.trim() !== '');
-        newImports.forEach((imp: string) => globalImports.add(imp));
-        store.addImports(newImports);
+          .map((i: string) => i.trim())
+          .filter((i: string) => i !== '' && SAFE_IMPORT_LINE_RE.test(i));
+        if (newImports.length > 0) {
+          newImports.forEach((imp: string) => globalImports.add(imp));
+          store.addImports(newImports);
+          const safeImportsStr = newImports.join('\n');
 
-        for (const id in nodes) {
-          if (id !== data.nodeId) {
-            sendToNode(id, {
-              type: 'import_sync',
-              taskId: 'sync-' + Date.now(),
-              payload: { imports: data.imports },
-            });
+          for (const id in nodes) {
+            if (id !== senderNodeId) {
+              sendToNode(id, {
+                type: 'import_sync',
+                taskId: 'sync-' + Date.now(),
+                payload: { imports: safeImportsStr },
+              });
+            }
           }
         }
       }
@@ -2169,16 +2342,20 @@ function attachSocketHandlers(
     browsers.delete(ws);
 
     let closedCloudId = opts.cloudId;
+    const wasActiveCloudSocket = Boolean(opts.cloudId && activeCloudSockets.get(opts.cloudId) === ws);
     if (opts.cloudId) {
-      if (activeCloudSockets.get(opts.cloudId) === ws) {
+      if (wasActiveCloudSocket) {
         activeCloudSockets.delete(opts.cloudId);
-      }
-      const existingCloud = store.getCloudNode(opts.cloudId);
-      if (existingCloud) {
-        if (existingCloud.status !== 'error') {
-          store.updateCloudNodeState(opts.cloudId, { status: 'disconnected' });
+        const existingCloud = store.getCloudNode(opts.cloudId);
+        if (existingCloud) {
+          if (existingCloud.status !== 'error') {
+            store.updateCloudNodeState(opts.cloudId, { status: 'disconnected' });
+          }
+        } else {
+          closedCloudId = undefined;
         }
       } else {
+        // Superseded socket closing asynchronously: do not overwrite newer connection status or spawn duplicate reconnects
         closedCloudId = undefined;
       }
     }
@@ -2189,6 +2366,7 @@ function attachSocketHandlers(
         const wasWorker = dropped.role === 'worker';
         rejectActiveTasksForNode(id, 'NODE_DISCONNECTED');
         rejectPendingOpsForNode(id, 'NODE_DISCONNECTED');
+        drainingNodes.delete(id);
         delete nodes[id];
         console.log('Node disconnected unexpectedly:', id);
         if (wasWorker) {
@@ -2212,7 +2390,7 @@ function attachSocketHandlers(
       }
     }
 
-    if (closedCloudId && store.getCloudNode(closedCloudId)) {
+    if (wasActiveCloudSocket && closedCloudId && store.getCloudNode(closedCloudId)) {
       scheduleCloudReconnect(closedCloudId);
       broadcastToBrowsers({ type: 'cluster_updated', reason: 'cloud_reconnecting', cloudId: closedCloudId });
     }
@@ -2493,12 +2671,15 @@ app.post('/patch/apply', authMiddleware, async (req: Request, res: Response) => 
         opPayload.expectedSha256 = bundle.sha256;
         opPayload.bundlePath = '/_cf/agent-bundle.tar.gz';
         if (worker.origin === 'cloud') {
+          // Inline bundle for cloud workers; never leak the Head's master CLUSTER_TOKEN to isolated cloud nodes
           opPayload.bundleBase64 = bundle.buffer.toString('base64');
-        } else if (headBaseUrl) {
-          opPayload.bundleUrl = `${headBaseUrl}/_cf/agent-bundle.tar.gz`;
-        }
-        if (CLUSTER_TOKEN) {
-          opPayload.token = CLUSTER_TOKEN;
+        } else {
+          if (headBaseUrl) {
+            opPayload.bundleUrl = `${headBaseUrl}/_cf/agent-bundle.tar.gz`;
+          }
+          if (CLUSTER_TOKEN) {
+            opPayload.token = CLUSTER_TOKEN;
+          }
         }
       }
 
@@ -2850,7 +3031,9 @@ app.get('/ssm/params/:name/value', authMiddleware, (req: Request<{ name: string 
 });
 
 function startLanDiscoveryBeacon() {
-  if (process.env.ENABLE_LAN_DISCOVERY === 'false') return;
+  const explicit = String(process.env.ENABLE_LAN_DISCOVERY || '').trim().toLowerCase();
+  if (explicit === 'false') return;
+  if (!ALLOW_LAN_BIND && explicit !== 'true') return;
   try {
     const udp = dgram.createSocket('udp4');
     udp.on('message', (msg, rinfo) => {
@@ -2941,7 +3124,8 @@ function startSinglePortGateway() {
         method: req.method,
         headers: {
           ...req.headers,
-          host: upstream.host,
+          // Preserve client Host header so Notebook's same-origin (Origin vs Host) security check works
+          host: req.headers.host || upstream.host,
         },
       },
       (proxyRes) => {
@@ -2949,6 +3133,12 @@ function startSinglePortGateway() {
         proxyRes.pipe(res, { end: true });
       }
     );
+
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        proxyReq.destroy();
+      }
+    });
 
     proxyReq.on('error', (err) => {
       console.error('Gateway proxy error:', err.message);

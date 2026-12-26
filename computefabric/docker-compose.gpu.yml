@@ -7,6 +7,9 @@ services:
       CF_GPU_PER_TASK: "${CF_GPU_PER_TASK:-1}"
     deploy:
       resources:
+        limits:
+          cpus: "${GPU_WORKER_CPUS:-8.0}"
+          memory: "${GPU_WORKER_MEMORY:-16G}"
         reservations:
           devices:
             - driver: nvidia

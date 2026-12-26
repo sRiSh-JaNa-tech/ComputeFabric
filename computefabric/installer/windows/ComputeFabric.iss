@@ -43,7 +43,6 @@ SetupIconFile=..\..\ComputeFabricNotebook\static\images\favicon.ico
 UninstallDisplayIcon={app}\app\ComputeFabricNotebook\static\images\favicon.ico
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 Compression=lzma2/ultra64
@@ -62,6 +61,17 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a &Desktop shortcut for ComputeFabric Notebook"; GroupDescription: "Additional shortcuts:"
 Name: "addtopath"; Description: "Add &computefabric and cf-cloud-worker CLI commands to PATH"; GroupDescription: "Command-line integration:"
 
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\app"
+Type: filesandordirs; Name: "{app}\bin"
+Type: filesandordirs; Name: "{app}\runtime\node"
+Type: filesandordirs; Name: "{app}\runtime\python\Lib\site-packages\computefabric_*"
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\app"
+Type: filesandordirs; Name: "{app}\bin"
+Type: filesandordirs; Name: "{app}\runtime"
+
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -79,6 +89,19 @@ Filename: "{app}\runtime\python\pythonw.exe"; Parameters: "-m computefabric_app 
 const
   EnvKeyUser = 'Environment';
   EnvKeySystem = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+  HWND_BROADCAST = $FFFF;
+  WM_SETTINGCHANGE = $001A;
+  SMTO_ABORTIFHUNG = $0002;
+
+function SendMessageTimeoutW(hWnd: LongWord; Msg: LongWord; wParam: LongWord; lParam: String; fuFlags: LongWord; uTimeout: LongWord; var lpdwResult: LongWord): LongWord;
+  external 'SendMessageTimeoutW@user32.dll stdcall';
+
+procedure BroadcastEnvironmentChange();
+var
+  Res: LongWord;
+begin
+  SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, 'Environment', SMTO_ABORTIFHUNG, 5000, Res);
+end;
 
 procedure StopRunningComputeFabric(InstallDir: String);
 var
@@ -93,6 +116,14 @@ begin
     Exec(PythonW, '-m computefabric_app stop', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(500);
   end;
+  // Also stop any lingering node.exe / python.exe running directly out of {app}\runtime
+  Exec('powershell.exe',
+    '-NoLogo -NoProfile -ExecutionPolicy Bypass -Command "' +
+    '$root = ''' + InstallDir + '\runtime\''; ' +
+    'Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -126,23 +157,51 @@ end;
 procedure AddDirToPath(DirToAdd: String);
 var
   RootKey: Integer;
-  SubKey, Paths, NormalizedPaths, NormalizedDir: String;
+  SubKey, Paths, Target, Part, CleanDir: String;
+  SemiPos: Integer;
+  Remaining: String;
 begin
   RootKey := GetEnvRootKey();
   SubKey := GetEnvSubKey();
-  if not RegQueryStringValue(RootKey, SubKey, 'Path', Paths) then
+  CleanDir := RemoveBackslashUnlessRoot(Trim(DirToAdd));
+
+  if RegValueExists(RootKey, SubKey, 'Path') then
+  begin
+    // Safety guard: never overwrite an existing Path if reading it fails
+    if not RegQueryStringValue(RootKey, SubKey, 'Path', Paths) then
+      Exit;
+  end
+  else
     Paths := '';
 
-  NormalizedPaths := ';' + Uppercase(Paths) + ';';
-  NormalizedDir := ';' + Uppercase(DirToAdd) + ';';
-  if Pos(NormalizedDir, NormalizedPaths) > 0 then
+  Target := Uppercase(CleanDir);
+  Remaining := Paths;
+  while Length(Remaining) > 0 do
+  begin
+    SemiPos := Pos(';', Remaining);
+    if SemiPos > 0 then
+    begin
+      Part := Copy(Remaining, 1, SemiPos - 1);
+      Delete(Remaining, 1, SemiPos);
+    end
+    else
+    begin
+      Part := Remaining;
+      Remaining := '';
+    end;
+    if Uppercase(RemoveBackslashUnlessRoot(Trim(Part))) = Target then
+      Exit;
+  end;
+
+  if Length(Paths) + Length(CleanDir) + 2 > 4096 then
     Exit;
 
   if (Length(Paths) > 0) and (Paths[Length(Paths)] <> ';') then
     Paths := Paths + ';';
-  Paths := Paths + DirToAdd;
+  Paths := Paths + CleanDir;
 
   RegWriteExpandStringValue(RootKey, SubKey, 'Path', Paths);
+  BroadcastEnvironmentChange();
 end;
 
 procedure RemoveDirFromPath(DirToRemove: String);
@@ -150,14 +209,16 @@ var
   RootKey: Integer;
   SubKey, Paths, Target, NewPaths, Part: String;
   SemiPos: Integer;
+  Found: Boolean;
 begin
   RootKey := GetEnvRootKey();
   SubKey := GetEnvSubKey();
   if not RegQueryStringValue(RootKey, SubKey, 'Path', Paths) then
     Exit;
 
-  Target := Uppercase(RemoveBackslashUnlessRoot(DirToRemove));
+  Target := Uppercase(RemoveBackslashUnlessRoot(Trim(DirToRemove)));
   NewPaths := '';
+  Found := False;
   while Length(Paths) > 0 do
   begin
     SemiPos := Pos(';', Paths);
@@ -172,7 +233,11 @@ begin
       Paths := '';
     end;
 
-    if (Trim(Part) <> '') and (Uppercase(RemoveBackslashUnlessRoot(Trim(Part))) <> Target) then
+    if Uppercase(RemoveBackslashUnlessRoot(Trim(Part))) = Target then
+    begin
+      Found := True;
+    end
+    else if Trim(Part) <> '' then
     begin
       if NewPaths <> '' then
         NewPaths := NewPaths + ';';
@@ -180,7 +245,12 @@ begin
     end;
   end;
 
-  RegWriteExpandStringValue(RootKey, SubKey, 'Path', NewPaths);
+  // Only rewrite registry if our directory was actually present
+  if Found then
+  begin
+    RegWriteExpandStringValue(RootKey, SubKey, 'Path', NewPaths);
+    BroadcastEnvironmentChange();
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

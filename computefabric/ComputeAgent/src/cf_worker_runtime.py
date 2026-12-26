@@ -1,12 +1,67 @@
 import base64
 import concurrent.futures
+import hashlib
+import hmac
 import inspect
 import math
+import os
 import sys
 import textwrap
+import time
 import uuid
 
 import cloudpickle
+
+
+def _decode_json_safe(val):
+    if isinstance(val, dict):
+        cf_type = val.get("__cf_type__")
+        if cf_type == "float":
+            v = val.get("value")
+            if v == "nan":
+                return float("nan")
+            if v == "inf":
+                return float("inf")
+            if v == "-inf":
+                return float("-inf")
+        if cf_type == "ndarray_bytes":
+            import numpy as np
+
+            raw = base64.b64decode(val["b64"].encode("ascii"))
+            return np.frombuffer(raw, dtype=np.dtype(val["dtype"])).reshape(val["shape"]).copy()
+        if cf_type == "tuple":
+            return tuple(_decode_json_safe(x) for x in val.get("items", []))
+        if cf_type == "set":
+            return {_decode_json_safe(x) for x in val.get("items", [])}
+        return {k: _decode_json_safe(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_decode_json_safe(x) for x in val]
+    return val
+
+
+def _decode_remote_result(data: dict):
+    if "result_json" in data and data["result_json"] is not None:
+        return _decode_json_safe(data["result_json"])
+    if data.get("result_b64"):
+        if os.getenv("CF_ALLOW_UNSAFE_PICKLE", "false").strip().lower() != "true":
+            raise RuntimeError(
+                "Refusing unsafe cloudpickle result deserialization "
+                "(return JSON/tuple/dict/ndarray types or set CF_ALLOW_UNSAFE_PICKLE=true)"
+            )
+        token = (os.getenv("CF_CLUSTER_TOKEN") or "").strip()
+        sig = data.get("result_sig") or ""
+        if token:
+            if not sig:
+                raise RuntimeError("Missing HMAC signature on remote pickle result")
+            expected = hmac.new(
+                token.encode("utf-8"),
+                data["result_b64"].encode("ascii"),
+                hashlib.sha256,
+            ).hexdigest()
+            if not hmac.compare_digest(sig, expected):
+                raise RuntimeError("Invalid HMAC signature on remote pickle result")
+        return cloudpickle.loads(base64.b64decode(data["result_b64"].encode("ascii")))
+    return None
 
 
 def _extract_callable_source(fn):
@@ -76,8 +131,8 @@ class WorkerComputeFabricRuntime:
         except Exception:
             return default
 
-    def _execute_callable(self, fn, args, kwargs, target="auto", timeout=300):
-        task_id = f"cf-submit-{uuid.uuid4().hex[:10]}"
+    def _execute_callable(self, fn, args, kwargs, target="auto", timeout=300, task_id=None):
+        task_id = task_id or f"cf-submit-{uuid.uuid4().hex[:10]}"
         fn_source, fn_name = _extract_callable_source(fn)
         payload = {
             "mode": "callable",
@@ -103,17 +158,21 @@ class WorkerComputeFabricRuntime:
             print(data["output"], end="" if data["output"].endswith("\n") else "\n", flush=True)
         if data.get("error"):
             raise RuntimeError(f"Remote execution error on {data.get('nodeName')}: {data['error']}")
-        if data.get("result_b64"):
-            return cloudpickle.loads(base64.b64decode(data["result_b64"].encode("ascii")))
-        return None
+        return _decode_remote_result(data)
 
     def submit(self, fn, *args, target="auto", timeout=300, **kwargs) -> WorkerRemoteFuture:
         task_id = f"cf-future-{uuid.uuid4().hex[:10]}"
-        fut = self._executor.submit(self._execute_callable, fn, args, kwargs, target, timeout)
+        fut = self._executor.submit(self._execute_callable, fn, args, kwargs, target, timeout, task_id)
         return WorkerRemoteFuture(fut, task_id=task_id, target=target)
 
     def gather(self, futures, timeout=None):
-        return [f.result(timeout=timeout) for f in futures]
+        if timeout is None:
+            return [f.result() for f in futures]
+        deadline = time.monotonic() + float(timeout)
+        results = []
+        for f in futures:
+            results.append(f.result(timeout=max(0.0, deadline - time.monotonic())))
+        return results
 
     def map(self, fn, items, chunk_size=None, timeout=300):
         item_list = list(items)
@@ -134,31 +193,35 @@ class WorkerComputeFabricRuntime:
         fn_source, fn_name = _extract_callable_source(fn)
         py_version = f"{sys.version_info.major}.{sys.version_info.minor}"
         batch_id = f"batch-{uuid.uuid4().hex[:8]}"
+        shared_payload = {
+            "mode": "map_chunk",
+            "py_version": py_version,
+            "fn_source": fn_source,
+            "fn_name": fn_name,
+            "fn_b64": fn_b64,
+        }
         batch_tasks = [
             {
                 "taskId": f"cf-map-{uuid.uuid4().hex[:8]}-{idx}",
                 "type": "execute",
                 "payload": {
-                    "mode": "map_chunk",
-                    "py_version": py_version,
-                    "fn_source": fn_source,
-                    "fn_name": fn_name,
-                    "fn_b64": fn_b64,
                     "items_b64": base64.b64encode(cloudpickle.dumps(chunk)).decode("ascii"),
                 },
             }
             for idx, chunk in enumerate(chunks)
         ]
 
+        waves = max(1, math.ceil(len(chunks) / total_slots))
         body = self._rpc_call(
             "distribute_batch",
             {
                 "batchId": batch_id,
+                "sharedPayload": shared_payload,
                 "tasks": batch_tasks,
                 "maxRetries": 2,
                 "timeoutMs": int(timeout * 1000),
             },
-            timeout=timeout + 20,
+            timeout=max(timeout + 30, timeout * waves + 30),
         )
         results = body.get("results", [])
         combined = []
@@ -170,7 +233,7 @@ class WorkerComputeFabricRuntime:
                 print(r["output"], end="" if r["output"].endswith("\n") else "\n", flush=True)
             if r.get("error"):
                 raise RuntimeError(f"Distributed chunk {r.get('index')} failed: {r['error']}")
-            chunk_res = cloudpickle.loads(base64.b64decode(r["result_b64"].encode("ascii")))
+            chunk_res = _decode_remote_result(r)
             combined.extend(chunk_res)
 
         print(

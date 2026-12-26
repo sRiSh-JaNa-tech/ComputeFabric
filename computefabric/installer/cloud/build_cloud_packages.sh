@@ -114,15 +114,25 @@ echo "    Sdist: computefabric-cloud-latest.tar.gz"
 step "Installing ComputeAgent + GPU telemetry into bundled Python"
 "$BUNDLED_PY" -m pip install --no-cache-dir "$WHL_FILE[gpu]"
 
-# Remove build-machine pip script shebangs and provide a clean relocatable pip wrapper
+# Rewrite hardcoded build-machine shebangs in runtime/python/bin/* so pip/ipython/etc. are 100% relocatable
 rm -f "$STAGE_DIR/runtime/python/bin/cf-cloud-worker" "$STAGE_DIR/runtime/python/bin/computefabric"
-cat > "$STAGE_DIR/bin/cf-pip" <<'EOF'
+for script in "$STAGE_DIR/runtime/python/bin/"*; do
+  if [[ -f "$script" ]] && head -c 2 "$script" 2>/dev/null | grep -q '^#!'; then
+    if head -n 1 "$script" | grep -q 'python'; then
+      sed -i '1s|^#!.*|#!/usr/bin/env python3|' "$script"
+    fi
+  fi
+done
+
+for pshim in cf-pip pip pip3; do
+  cat > "$STAGE_DIR/bin/$pshim" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 SELF_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 exec "$SELF_DIR/../runtime/python/bin/python3" -m pip "$@"
 EOF
-chmod +x "$STAGE_DIR/bin/cf-pip"
+  chmod +x "$STAGE_DIR/bin/$pshim"
+done
 
 # 5. Create relocatable CUDA/GPU-aware cf-cloud-worker launcher wrapper
 cat > "$STAGE_DIR/bin/cf-cloud-worker" <<'EOF'
@@ -133,15 +143,20 @@ SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 INSTALL_ROOT="$(cd "$(dirname "$SELF_PATH")/.." && pwd)"
 BUNDLED_PY="$INSTALL_ROOT/runtime/python/bin/python3"
 
-# Ensure NVIDIA / CUDA tools and shared libraries are visible even under systemd
+# Ensure NVIDIA / CUDA tools are visible even under systemd
 for d in /usr/local/nvidia/bin /usr/local/cuda/bin; do
   if [[ -d "$d" ]] && [[ ":${PATH:-}:" != *":$d:"* ]]; then
     export PATH="$d:${PATH:-/usr/local/bin:/usr/bin:/bin}"
   fi
 done
-for d in /usr/local/nvidia/lib64 /usr/local/cuda/lib64 /usr/local/cuda/targets/x86_64-linux/lib; do
+# Prepend NVIDIA driver libs (/usr/local/nvidia/lib64), but APPEND /usr/local/cuda/lib64
+# so host CUDA toolkit never shadows PyTorch wheels' bundled CUDA libraries
+if [[ -d /usr/local/nvidia/lib64 ]] && [[ ":${LD_LIBRARY_PATH:-}:" != *":/usr/local/nvidia/lib64:"* ]]; then
+  export LD_LIBRARY_PATH="/usr/local/nvidia/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+for d in /usr/local/cuda/lib64 /usr/local/cuda/targets/x86_64-linux/lib; do
   if [[ -d "$d" ]] && [[ ":${LD_LIBRARY_PATH:-}:" != *":$d:"* ]]; then
-    export LD_LIBRARY_PATH="$d${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$d"
   fi
 done
 
@@ -151,7 +166,11 @@ FILTERED_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --use-env-python)
-      if [[ $# -ge 2 ]] && [[ "${2:-}" != -* ]] && [[ -x "${2:-}" ]]; then
+      if [[ $# -ge 2 ]] && [[ "${2:-}" != -* ]]; then
+        if [[ ! -x "$2" ]]; then
+          echo "[cf-cloud-worker] Specified Python not found or not executable: $2" >&2
+          exit 1
+        fi
         USE_PY="$2"
         shift 2
       else
@@ -175,9 +194,16 @@ if [[ -n "$USE_PY" ]]; then
     echo "[cf-cloud-worker] Specified Python not found or not executable: $USE_PY" >&2
     exit 1
   fi
+  export CF_USE_PYTHON="$USE_PY"
   if ! "$USE_PY" -c "import computefabric_cloud" >/dev/null 2>&1; then
     WHL="$(find "$INSTALL_ROOT/wheel" -maxdepth 1 -name 'computefabric_cloud-*.whl' | head -n1 || true)"
     if [[ -n "$WHL" ]]; then
+      # Guard against Debian/Ubuntu PEP 668 externally-managed system Python
+      STDLIB_DIR="$("$USE_PY" -c 'import sysconfig; print(sysconfig.get_path("stdlib"))' 2>/dev/null || true)"
+      if [[ -n "$STDLIB_DIR" ]] && [[ -f "$STDLIB_DIR/EXTERNALLY-MANAGED" ]]; then
+        echo "[cf-cloud-worker] $USE_PY is externally managed (PEP 668). Activate a venv/Conda GPU env or omit --use-env-python to use the bundled Python runtime." >&2
+        exit 1
+      fi
       echo "[cf-cloud-worker] Installing ComputeFabric agent into GPU/env Python ($USE_PY)..."
       "$USE_PY" -m pip install --quiet "$WHL"
     fi
@@ -210,6 +236,7 @@ set -euo pipefail
 
 INSTALL_DIR=""
 INSTALL_ONLY=0
+REINSTALL=0
 INSTALL_SERVICE=0
 INSTALL_GPU=0
 RUN_DOCTOR=0
@@ -223,7 +250,9 @@ TOKEN="${CF_CLUSTER_TOKEN:-}"
 NODE_NAME="${CF_NODE_NAME:-}"
 GPUS_ARG=""
 GPU_PER_TASK=0
+NO_GPU_AUTO=0
 EXTRA_ARGS=()
+BUNDLE_VERSION="__CF_VERSION__"
 
 show_help() {
   cat <<'HELP'
@@ -264,6 +293,13 @@ Options:
 HELP
 }
 
+require_val() {
+  if [[ $# -lt 2 ]] || [[ -z "${2:-}" ]]; then
+    echo "Error: option $1 requires a value." >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help)
@@ -271,9 +307,13 @@ while [[ $# -gt 0 ]]; do
       exit 0
       ;;
     --install-dir)
-      INSTALL_DIR="$2"; shift 2 ;;
+      require_val "$@"; INSTALL_DIR="$2"; shift 2 ;;
+    --install-dir=*)
+      INSTALL_DIR="${1#*=}"; shift ;;
     --install-only)
       INSTALL_ONLY=1; shift ;;
+    --reinstall|--force)
+      REINSTALL=1; shift ;;
     --install-service)
       INSTALL_SERVICE=1; shift ;;
     --install-gpu)
@@ -287,28 +327,56 @@ while [[ $# -gt 0 ]]; do
         USE_ENV_PYTHON="auto"; shift
       fi
       ;;
+    --use-env-python=*)
+      USE_ENV_PYTHON="${1#*=}"; shift ;;
     --mode)
-      MODE="$2"; shift 2 ;;
+      require_val "$@"; MODE="$2"; shift 2 ;;
+    --mode=*)
+      MODE="${1#*=}"; shift ;;
     --listen-host)
-      LISTEN_HOST="$2"; shift 2 ;;
+      require_val "$@"; LISTEN_HOST="$2"; shift 2 ;;
+    --listen-host=*)
+      LISTEN_HOST="${1#*=}"; shift ;;
     --listen-port)
-      LISTEN_PORT="$2"; shift 2 ;;
+      require_val "$@"; LISTEN_PORT="$2"; shift 2 ;;
+    --listen-port=*)
+      LISTEN_PORT="${1#*=}"; shift ;;
     --port)
-      HEALTH_PORT="$2"; shift 2 ;;
+      require_val "$@"; HEALTH_PORT="$2"; shift 2 ;;
+    --port=*)
+      HEALTH_PORT="${1#*=}"; shift ;;
     --head-url)
-      HEAD_URL="$2"; shift 2 ;;
+      require_val "$@"; HEAD_URL="$2"; shift 2 ;;
+    --head-url=*)
+      HEAD_URL="${1#*=}"; shift ;;
     --token)
-      TOKEN="$2"; shift 2 ;;
+      require_val "$@"; TOKEN="$2"; shift 2 ;;
+    --token=*)
+      TOKEN="${1#*=}"; shift ;;
     --name)
-      NODE_NAME="$2"; shift 2 ;;
+      require_val "$@"; NODE_NAME="$2"; shift 2 ;;
+    --name=*)
+      NODE_NAME="${1#*=}"; shift ;;
     --gpus)
-      GPUS_ARG="$2"; shift 2 ;;
+      require_val "$@"; GPUS_ARG="$2"; shift 2 ;;
+    --gpus=*)
+      GPUS_ARG="${1#*=}"; shift ;;
     --gpu-per-task)
       GPU_PER_TASK=1; shift ;;
+    --no-gpu-per-task|--no-gpu-auto)
+      NO_GPU_AUTO=1; shift ;;
     *)
       EXTRA_ARGS+=("$1"); shift ;;
   esac
 done
+
+# Pre-flight architecture check before touching any files
+ARCH="$(uname -m)"
+if [[ "$ARCH" != "x86_64" ]]; then
+  echo "Error: This self-contained bundle is for Linux x86_64 (detected: $ARCH)." >&2
+  echo "On $ARCH, install via pip: pip install https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/computefabric-cloud-latest.tar.gz" >&2
+  exit 1
+fi
 
 if [[ -z "$INSTALL_DIR" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -324,13 +392,44 @@ else
   BIN_LINK_DIR="$HOME/.local/bin"
 fi
 
-echo "==> Installing ComputeFabric Cloud Agent to $INSTALL_DIR..."
-mkdir -p "$INSTALL_DIR" "$BIN_LINK_DIR"
-rm -rf "$INSTALL_DIR/runtime" "$INSTALL_DIR/bin" "$INSTALL_DIR/wheel"
+# Preserve existing runtime (including user-installed CUDA PyTorch) when same version is already installed
+EXISTING_VER=""
+if [[ -f "$INSTALL_DIR/VERSION" ]]; then
+  EXISTING_VER="$(tr -d '[:space:]' < "$INSTALL_DIR/VERSION" 2>/dev/null || true)"
+fi
 
-ARCHIVE_LINE="$(awk '/^__CF_ARCHIVE_BELOW__$/ {print NR + 1; exit 0;}' "$0")"
-tail -n +"$ARCHIVE_LINE" "$0" | tar -xz -C "$INSTALL_DIR"
+if [[ "$REINSTALL" -eq 0 ]] && [[ "$EXISTING_VER" == "$BUNDLE_VERSION" ]] && [[ -x "$INSTALL_DIR/bin/cf-cloud-worker" ]]; then
+  echo "==> ComputeFabric Cloud Agent v${BUNDLE_VERSION} already installed at $INSTALL_DIR (pass --reinstall to overwrite)."
+else
+  ARCHIVE_LINE="$(awk '/^__CF_ARCHIVE_BELOW__$/ {print NR + 1; exit 0;}' "$0" 2>/dev/null || true)"
+  if [[ -z "$ARCHIVE_LINE" ]] || [[ ! -r "$0" ]]; then
+    echo "Error: Could not locate embedded archive payload in $0." >&2
+    exit 1
+  fi
 
+  echo "==> Installing ComputeFabric Cloud Agent v${BUNDLE_VERSION} to $INSTALL_DIR..."
+  mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_LINK_DIR"
+  STAGE_TMP="${INSTALL_DIR}.new.$$"
+  rm -rf "$STAGE_TMP"
+  mkdir -p "$STAGE_TMP"
+  if ! tail -n +"$ARCHIVE_LINE" "$0" | tar -xz -C "$STAGE_TMP"; then
+    rm -rf "$STAGE_TMP"
+    echo "Error: Archive extraction failed; existing installation was untouched." >&2
+    exit 1
+  fi
+
+  if [[ -d "$INSTALL_DIR" ]]; then
+    OLD_TMP="${INSTALL_DIR}.old.$$"
+    rm -rf "$OLD_TMP"
+    mv "$INSTALL_DIR" "$OLD_TMP"
+    mv "$STAGE_TMP" "$INSTALL_DIR"
+    rm -rf "$OLD_TMP"
+  else
+    mv "$STAGE_TMP" "$INSTALL_DIR"
+  fi
+fi
+
+mkdir -p "$BIN_LINK_DIR"
 ln -sf "$INSTALL_DIR/bin/cf-cloud-worker" "$BIN_LINK_DIR/cf-cloud-worker"
 echo "==> Installed CLI: $BIN_LINK_DIR/cf-cloud-worker"
 
@@ -370,8 +469,12 @@ if [[ -z "$TOKEN" ]]; then
 fi
 
 # Auto-enable --gpu-per-task if NVIDIA GPUs are present and user didn't disable
-if [[ "$GPU_PER_TASK" -eq 0 ]] && command -v nvidia-smi >/dev/null 2>&1; then
-  if nvidia-smi -L >/dev/null 2>&1; then
+if [[ "$GPU_PER_TASK" -eq 0 ]] && [[ "$NO_GPU_AUTO" -eq 0 ]]; then
+  SMI_BIN="$(command -v nvidia-smi || true)"
+  for cand in /usr/bin/nvidia-smi /usr/local/nvidia/bin/nvidia-smi /usr/local/cuda/bin/nvidia-smi; do
+    if [[ -z "$SMI_BIN" ]] && [[ -x "$cand" ]]; then SMI_BIN="$cand"; fi
+  done
+  if [[ -n "$SMI_BIN" ]] && timeout 3 "$SMI_BIN" -L >/dev/null 2>&1; then
     GPU_PER_TASK=1
   fi
 fi
@@ -416,6 +519,7 @@ exit 0
 __CF_ARCHIVE_BELOW__
 HEADER_EOF
 
+sed -i "s/__CF_VERSION__/${VERSION}/g" "$RUN_HEADER"
 RUN_STABLE="$DIST_DIR/computefabric-agent-linux-x86_64.run"
 RUN_VERSIONED="$DIST_DIR/computefabric-agent-${VERSION}-linux-x86_64.run"
 cat "$RUN_HEADER" "$PAYLOAD_TGZ" > "$RUN_STABLE"
@@ -480,11 +584,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=/etc/computefabric/agent.env
+EnvironmentFile=-/etc/computefabric/agent.env
 Environment="PYTHONUNBUFFERED=1"
 Environment="PATH=/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart=/usr/local/bin/cf-cloud-worker run
 Restart=always
+RestartPreventExitStatus=42
 RestartSec=3
 StartLimitIntervalSec=0
 
@@ -497,13 +602,16 @@ cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
 set -e
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload >/dev/null 2>&1 || true
+  if [[ "${1:-}" == "configure" ]] && systemctl is-active --quiet computefabric-worker 2>/dev/null; then
+    systemctl try-restart computefabric-worker >/dev/null 2>&1 || true
+  fi
 fi
 echo ""
 echo "ComputeFabric Cloud Agent installed!"
 echo "  Quick test:   cf-cloud-worker doctor"
 echo "  Run now:      cf-cloud-worker run --mode server --token \"<YOUR_TOKEN>\" --name \"$(hostname)\""
 echo "  GPU PyTorch:  sudo cf-cloud-worker install-gpu"
-echo "  systemd svc:  sudo cp /etc/computefabric/agent.env.example /etc/computefabric/agent.env"
+echo "  systemd svc:  sudo install -m 600 /etc/computefabric/agent.env.example /etc/computefabric/agent.env"
 echo "                (edit CF_CLUSTER_TOKEN, then: sudo systemctl enable --now computefabric-worker)"
 echo ""
 EOF
@@ -512,9 +620,12 @@ chmod 755 "$DEB_ROOT/DEBIAN/postinst"
 cat > "$DEB_ROOT/DEBIAN/prerm" <<'EOF'
 #!/usr/bin/env bash
 set -e
-if command -v systemctl >/dev/null 2>&1; then
-  systemctl stop computefabric-worker >/dev/null 2>&1 || true
-  systemctl disable computefabric-worker >/dev/null 2>&1 || true
+# Only stop and disable service on actual package removal/purge (never on dpkg upgrade!)
+if [[ "${1:-}" == "remove" || "${1:-}" == "purge" ]]; then
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl stop computefabric-worker >/dev/null 2>&1 || true
+    systemctl disable computefabric-worker >/dev/null 2>&1 || true
+  fi
 fi
 EOF
 chmod 755 "$DEB_ROOT/DEBIAN/prerm"

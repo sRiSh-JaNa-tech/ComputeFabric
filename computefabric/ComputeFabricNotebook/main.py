@@ -5,6 +5,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import queue
 import secrets
@@ -100,19 +101,25 @@ def _is_cacheable(key: str, val) -> bool:
 
 
 def _serialize(val):
-    """Serialize a Python value into a JSON-safe typed envelope."""
-    if isinstance(val, (int, float, str, bool, type(None))):
+    """Serialize a Python value into a strict RFC-8259 JSON-safe typed envelope."""
+    if isinstance(val, (int, str, bool, type(None))):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val):
+            return {"__cf_type__": "float", "__cf_data__": "nan"}
+        if math.isinf(val):
+            return {"__cf_type__": "float", "__cf_data__": "inf" if val > 0 else "-inf"}
         return val
     if isinstance(val, list):
         try:
-            json.dumps(val)
+            json.dumps(val, allow_nan=False)
             return val
         except (TypeError, ValueError):
             return {"__cf_type__": "list", "__cf_data__": [_serialize(x) for x in val]}
 
     if isinstance(val, dict):
         try:
-            json.dumps(val)
+            json.dumps(val, allow_nan=False)
             return val
         except (TypeError, ValueError):
             return {
@@ -201,6 +208,15 @@ def _deserialize(val):
     cf_type = val["__cf_type__"]
     cf_data = val.get("__cf_data__")
 
+    if cf_type == "float":
+        if cf_data == "nan":
+            return float("nan")
+        if cf_data == "inf":
+            return float("inf")
+        if cf_data == "-inf":
+            return float("-inf")
+        return cf_data
+
     if cf_type == "dataframe":
         try:
             import pandas as pd
@@ -257,24 +273,29 @@ def _deserialize(val):
     return val
 
 
+_globals_sync_lock = threading.Lock()
+
+
 def _sync_globals_to_cache():
     """Push serializable kernel_globals to comm_server's SQLite-backed state store."""
-    try:
-        payload = {
-            key: _serialize(val)
-            for key, val in list(kernel_globals.items())
-            if _is_cacheable(key, val)
-        }
-        if not payload:
-            return
-        requests.put(
-            f"{COMM_SERVER_URL}/vars/batch",
-            headers=_comm_headers(),
-            json={"vars": payload, "originNodeId": "notebook-engine"},
-            timeout=5,
-        )
-    except Exception as e:
-        print(f"[Cache] ERROR syncing globals: {e}", flush=True)
+    with _globals_sync_lock:
+        try:
+            payload = {
+                key: _serialize(val)
+                for key, val in list(kernel_globals.items())
+                if _is_cacheable(key, val)
+            }
+            if not payload:
+                return
+            body = json.dumps({"vars": payload, "originNodeId": "notebook-engine"}, allow_nan=False)
+            requests.put(
+                f"{COMM_SERVER_URL}/vars/batch",
+                headers={**_comm_headers(), "Content-Type": "application/json"},
+                data=body.encode("utf-8"),
+                timeout=5,
+            )
+        except Exception as e:
+            print(f"[Cache] ERROR syncing globals: {e}", flush=True)
 
 
 input_lock = threading.Lock()
@@ -396,20 +417,16 @@ class StreamingCapture:
 
                 combined_text = "".join(text_buffer)
                 if self.ws:
-                    try:
-                        self.ws.send(
-                            json.dumps(
-                                {
-                                    "type": "execute_output",
-                                    "nodeId": self.node_id,
-                                    "taskId": self.task_id,
-                                    "data": combined_text,
-                                    "stream": stream_type,
-                                }
-                            )
-                        )
-                    except Exception:
-                        pass
+                    _ws_send_json(
+                        self.ws,
+                        {
+                            "type": "execute_output",
+                            "nodeId": self.node_id,
+                            "taskId": self.task_id,
+                            "data": combined_text,
+                            "stream": stream_type,
+                        },
+                    )
                 time.sleep(0.05)
             except queue.Empty:
                 continue
@@ -481,7 +498,29 @@ class StreamingCapture:
 
 
 ws_client = None
+_ws_send_lock = threading.Lock()
 _last_local_reset_ts = 0.0
+
+
+def _ws_send_json(ws, payload: dict) -> bool:
+    if ws is None:
+        return False
+    try:
+        raw = json.dumps(payload, allow_nan=False)
+        with _ws_send_lock:
+            ws.send(raw)
+        return True
+    except Exception:
+        return False
+
+
+def _is_safe_import_code(code_str: str) -> bool:
+    """Ensure import_sync only executes pure ast.Import / ast.ImportFrom statements."""
+    try:
+        tree = ast.parse(code_str, mode="exec")
+    except SyntaxError:
+        return False
+    return bool(tree.body) and all(isinstance(node, (ast.Import, ast.ImportFrom)) for node in tree.body)
 
 
 def start_ws_client():
@@ -494,8 +533,8 @@ def start_ws_client():
                     msg_type = data.get("type")
                     if msg_type == "import_sync":
                         imports_code = (data.get("payload") or {}).get("imports", "")
-                        if imports_code:
-                            exec(imports_code, kernel_globals)
+                        if imports_code and _is_safe_import_code(imports_code):
+                            exec(compile(imports_code, "<import_sync>", "exec"), kernel_globals)
                     elif msg_type == "var_sync":
                         vars_data = (data.get("payload") or {}).get("vars", {})
                         for k, v in vars_data.items():
@@ -510,16 +549,15 @@ def start_ws_client():
                     pass
 
             def on_open(ws):
-                ws.send(
-                    json.dumps(
-                        {
-                            "type": "register",
-                            "nodeId": "notebook-engine",
-                            "nodeName": "Head Notebook",
-                            "role": "notebook",
-                            "token": CLUSTER_TOKEN,
-                        }
-                    )
+                _ws_send_json(
+                    ws,
+                    {
+                        "type": "register",
+                        "nodeId": "notebook-engine",
+                        "nodeName": "Head Notebook",
+                        "role": "notebook",
+                        "token": CLUSTER_TOKEN,
+                    },
                 )
                 print(f"Notebook connected to CommServer at {COMM_SERVER_WS_URL}", flush=True)
 
@@ -529,7 +567,7 @@ def start_ws_client():
                 on_message=on_message,
             )
             ws_client = ws
-            ws.run_forever()
+            ws.run_forever(ping_interval=15, ping_timeout=5)
         except Exception as e:
             print(f"[WS CLIENT ERROR] {e}", flush=True)
         time.sleep(3)
@@ -1102,6 +1140,16 @@ def api_delete_variable(name):
     session_id = request.args.get("sessionId") or "default"
     sess = kernel_manager.get_or_create(session_id)
     deleted = sess.delete_variable(name)
+    if deleted and session_id == "default":
+        try:
+            encoded = urllib.parse.quote(name, safe="")
+            requests.delete(
+                f"{COMM_SERVER_URL}/vars/delete/{encoded}",
+                headers=_comm_headers(),
+                timeout=3,
+            )
+        except Exception:
+            pass
     return jsonify({"deleted": deleted, "name": name})
 
 

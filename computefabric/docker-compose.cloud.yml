@@ -9,4 +9,4 @@ services:
       CF_LISTEN_PORT: "${CF_LISTEN_PORT:-8765}"
       CF_NODE_ORIGIN: "cloud"
     ports:
-      - "${CF_LISTEN_PORT:-8765}:8765"
+      - "${CF_LISTEN_PORT:-8765}:${CF_LISTEN_PORT:-8765}"

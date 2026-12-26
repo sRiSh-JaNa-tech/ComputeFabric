@@ -8,6 +8,7 @@ import math
 import os
 import sys
 import textwrap
+import time
 import uuid
 
 import cloudpickle
@@ -16,7 +17,13 @@ import requests
 
 def _encode_json_safe(val):
     """Encode common Python return values without pickle; raise TypeError if unsupported."""
-    if val is None or isinstance(val, (bool, int, float, str)):
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val):
+            return {"__cf_type__": "float", "value": "nan"}
+        if math.isinf(val):
+            return {"__cf_type__": "float", "value": "inf" if val > 0 else "-inf"}
         return val
     if isinstance(val, tuple):
         return {"__cf_type__": "tuple", "items": [_encode_json_safe(x) for x in val]}
@@ -31,12 +38,40 @@ def _encode_json_safe(val):
                 raise TypeError("Non-string dict key")
             out[k] = _encode_json_safe(v)
         return out
+    # Version-independent NumPy ndarray envelope (avoids NumPy 2.x <-> 1.26.x pickle incompatibilities)
+    try:
+        import numpy as np
+
+        if isinstance(val, np.ndarray) and val.dtype != object and val.nbytes <= 16 * 1024 * 1024:
+            return {
+                "__cf_type__": "ndarray_bytes",
+                "dtype": str(val.dtype),
+                "shape": list(val.shape),
+                "b64": base64.b64encode(np.ascontiguousarray(val).tobytes()).decode("ascii"),
+            }
+        if isinstance(val, np.generic):
+            return _encode_json_safe(val.item())
+    except Exception:
+        pass
     raise TypeError(f"Unsupported JSON-safe type: {type(val).__name__}")
 
 
 def _decode_json_safe(val):
     if isinstance(val, dict):
         cf_type = val.get("__cf_type__")
+        if cf_type == "float":
+            v = val.get("value")
+            if v == "nan":
+                return float("nan")
+            if v == "inf":
+                return float("inf")
+            if v == "-inf":
+                return float("-inf")
+        if cf_type == "ndarray_bytes":
+            import numpy as np
+
+            raw = base64.b64decode(val["b64"].encode("ascii"))
+            return np.frombuffer(raw, dtype=np.dtype(val["dtype"])).reshape(val["shape"]).copy()
         if cf_type == "tuple":
             return tuple(_decode_json_safe(x) for x in val.get("items", []))
         if cf_type == "set":
@@ -125,8 +160,10 @@ class ComputeFabricRuntime:
                     "Refusing unsafe cloudpickle result deserialization from worker "
                     "(return JSON/tuple/dict types or set CF_ALLOW_UNSAFE_PICKLE=true)"
                 )
-            sig = data.get("result_sig", "")
-            if self.cluster_token and sig:
+            sig = data.get("result_sig") or ""
+            if self.cluster_token:
+                if not sig:
+                    raise RuntimeError("Missing HMAC signature on remote pickle result")
                 expected = hmac.new(
                     self.cluster_token.encode("utf-8"),
                     data[field_b64].encode("ascii"),
@@ -137,8 +174,8 @@ class ComputeFabricRuntime:
             return cloudpickle.loads(base64.b64decode(data[field_b64].encode("ascii")))
         return None
 
-    def _execute_callable(self, fn, args, kwargs, target="auto", timeout=300, require_gpu=False):
-        task_id = f"cf-submit-{uuid.uuid4().hex[:10]}"
+    def _execute_callable(self, fn, args, kwargs, target="auto", timeout=300, require_gpu=False, task_id=None):
+        task_id = task_id or f"cf-submit-{uuid.uuid4().hex[:10]}"
         effective_target = "auto-gpu" if (require_gpu and target == "auto") else target
         fn_source, fn_name = _extract_callable_source(fn)
         payload = {
@@ -164,6 +201,8 @@ class ComputeFabricRuntime:
             timeout=timeout + 10,
         )
         if resp.status_code == 503:
+            if require_gpu:
+                raise RuntimeError("No GPU worker nodes connected to execute cf.submit(require_gpu=True)")
             print("[cf] No worker containers connected; executing locally.", flush=True)
             return fn(*args, **kwargs)
         resp.raise_for_status()
@@ -177,12 +216,19 @@ class ComputeFabricRuntime:
     def submit(self, fn, *args, target="auto", timeout=300, require_gpu=False, **kwargs) -> RemoteFuture:
         """Asynchronously submit a Python callable to an auto-selected or named worker."""
         task_id = f"cf-future-{uuid.uuid4().hex[:10]}"
-        fut = self._executor.submit(self._execute_callable, fn, args, kwargs, target, timeout, require_gpu)
+        fut = self._executor.submit(self._execute_callable, fn, args, kwargs, target, timeout, require_gpu, task_id)
         return RemoteFuture(fut, task_id=task_id, target=target)
 
     def gather(self, futures, timeout=None):
         """Wait for a list of RemoteFutures and return their results in order."""
-        return [f.result(timeout=timeout) for f in futures]
+        if timeout is None:
+            return [f.result() for f in futures]
+        deadline = time.monotonic() + float(timeout)
+        results = []
+        for f in futures:
+            remaining = max(0.0, deadline - time.monotonic())
+            results.append(f.result(timeout=remaining))
+        return results
 
     def map(self, fn, items, chunk_size=None, timeout=300, fallback_local=True, require_gpu=False):
         """Distribute `fn(item)` across all connected worker containers in parallel."""
@@ -214,6 +260,13 @@ class ComputeFabricRuntime:
         py_version = f"{sys.version_info.major}.{sys.version_info.minor}"
 
         batch_id = f"batch-{uuid.uuid4().hex[:8]}"
+        shared_payload = {
+            "mode": "map_chunk",
+            "py_version": py_version,
+            "fn_source": fn_source,
+            "fn_name": fn_name,
+            "fn_b64": fn_b64,
+        }
         batch_tasks = []
         for idx, chunk in enumerate(chunks):
             batch_tasks.append(
@@ -222,28 +275,38 @@ class ComputeFabricRuntime:
                     "type": "execute",
                     "requireGpu": bool(require_gpu),
                     "payload": {
-                        "mode": "map_chunk",
-                        "py_version": py_version,
-                        "fn_source": fn_source,
-                        "fn_name": fn_name,
-                        "fn_b64": fn_b64,
                         "items_b64": base64.b64encode(cloudpickle.dumps(chunk)).decode("ascii"),
                     },
                 }
             )
 
-        resp = requests.post(
-            f"{self.comm_server_url}/distribute/batch",
-            headers=self._headers(),
-            json={
-                "batchId": batch_id,
-                "tasks": batch_tasks,
-                "maxRetries": 2,
-                "timeoutMs": int(timeout * 1000),
-                "requireGpu": bool(require_gpu),
-            },
-            timeout=timeout + 15,
-        )
+        waves = max(1, math.ceil(len(chunks) / total_slots))
+        http_timeout = max(timeout + 30, timeout * waves + 30)
+        try:
+            resp = requests.post(
+                f"{self.comm_server_url}/distribute/batch",
+                headers=self._headers(),
+                json={
+                    "batchId": batch_id,
+                    "sharedPayload": shared_payload,
+                    "tasks": batch_tasks,
+                    "maxRetries": 2,
+                    "timeoutMs": int(timeout * 1000),
+                    "requireGpu": bool(require_gpu),
+                },
+                timeout=http_timeout,
+            )
+        except (requests.Timeout, KeyboardInterrupt):
+            try:
+                requests.post(
+                    f"{self.comm_server_url}/interrupt",
+                    headers=self._headers(),
+                    json={"batchId": batch_id},
+                    timeout=5,
+                )
+            except Exception:
+                pass
+            raise
         resp.raise_for_status()
         body = resp.json()
         results = body.get("results", [])

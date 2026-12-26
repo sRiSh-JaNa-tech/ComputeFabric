@@ -14,6 +14,7 @@ services:
     ports:
       # Bind to loopback by default; set CF_HEAD_BIND_IP=0.0.0.0 in .env to expose on LAN
       - "${CF_HEAD_BIND_IP:-127.0.0.1}:8000:8000"
+      - "${CF_HEAD_BIND_IP:-127.0.0.1}:5381:5381/udp"
     environment:
       PORT: "5380"
       PUBLIC_PORT: "8000"
@@ -28,6 +29,7 @@ services:
       ENABLE_LAN_DISCOVERY: "${ENABLE_LAN_DISCOVERY:-false}"
     volumes:
       - comm_data:/app/data
+      - ./ComputeAgent/src:/app/ComputeAgent/src:ro
 
   notebook:
     build:

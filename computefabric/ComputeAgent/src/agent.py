@@ -331,16 +331,15 @@ class StreamingCapture:
                 combined_text = "".join(text_buffer)
                 if self.ws:
                     try:
-                        self.ws.send(
-                            json.dumps(
-                                {
-                                    "type": "execute_output",
-                                    "nodeId": self.node_id,
-                                    "taskId": self.task_id,
-                                    "data": combined_text,
-                                    "stream": stream_type,
-                                }
-                            )
+                        ws_send_json(
+                            self.ws,
+                            {
+                                "type": "execute_output",
+                                "nodeId": self.node_id,
+                                "taskId": self.task_id,
+                                "data": combined_text,
+                                "stream": stream_type,
+                            },
                         )
                     except Exception:
                         pass
@@ -457,9 +456,29 @@ STARTED_AT = time.time()
 ws_send_lock = threading.Lock()
 
 
+def _sanitize_for_json(obj):
+    if isinstance(obj, float):
+        if obj != obj:
+            return {"__cf_type__": "float", "__cf_data__": "nan"}
+        if obj == float("inf"):
+            return {"__cf_type__": "float", "__cf_data__": "inf"}
+        if obj == float("-inf"):
+            return {"__cf_type__": "float", "__cf_data__": "-inf"}
+        return obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_for_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_for_json(v) for v in obj]
+    return obj
+
+
 def ws_send_json(ws, payload):
+    try:
+        raw = json.dumps(payload, allow_nan=False)
+    except ValueError:
+        raw = json.dumps(_sanitize_for_json(payload), allow_nan=False)
     with ws_send_lock:
-        ws.send(json.dumps(payload))
+        ws.send(raw)
 
 
 def _style_fig_for_dark_bg(fig):
@@ -543,62 +562,127 @@ class AgentState:
 state = AgentState()
 task_queue = queue.Queue()
 TASK_THREAD_ID = None
+_EXECUTING_CELL = False
 pool_lock = threading.Lock()
 gpu_rr_lock = threading.Lock()
 gpu_rr_counter = 0
+_gpu_pools: dict[str, concurrent.futures.ProcessPoolExecutor] = {}
+_cached_gpu_tokens: list[str] | None = None
 
 
-def _create_process_pool():
-    # Ensure spawned child processes can import sibling worker modules in both Docker and pip installs
+def _pin_worker_gpu(gpu_token: str | None):
+    if gpu_token is not None:
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_token)
+
+
+def _ensure_src_on_pythonpath():
     src_dir = os.path.dirname(os.path.abspath(__file__))
     existing_pp = os.environ.get("PYTHONPATH", "")
     parts = [p for p in existing_pp.split(os.pathsep) if p]
     if src_dir not in parts:
         os.environ["PYTHONPATH"] = os.pathsep.join([src_dir] + parts) if parts else src_dir
-    return concurrent.futures.ProcessPoolExecutor(
-        max_workers=MAX_CONCURRENT_TASKS,
-        mp_context=multiprocessing.get_context("spawn"),
-    )
 
 
-process_pool = _create_process_pool()
+def _create_process_pool(max_workers: int = None, pinned_gpu_token: str | None = None):
+    _ensure_src_on_pythonpath()
+    kwargs = {
+        "max_workers": max_workers or MAX_CONCURRENT_TASKS,
+        "mp_context": multiprocessing.get_context("spawn"),
+    }
+    if pinned_gpu_token is not None:
+        kwargs["initializer"] = _pin_worker_gpu
+        kwargs["initargs"] = (pinned_gpu_token,)
+    return concurrent.futures.ProcessPoolExecutor(**kwargs)
 
 
-def get_process_pool():
-    with pool_lock:
-        return process_pool
+process_pool: concurrent.futures.ProcessPoolExecutor | None = None
 
 
-def recreate_process_pool(reason: str):
-    """Self-heal a broken ProcessPoolExecutor after a subprocess OOM or crash."""
-    global process_pool
-    with pool_lock:
-        old_pool = process_pool
-        process_pool = _create_process_pool()
-        state.heal_count += 1
-        state.last_heal_reason = f"ProcessPool recreated: {reason}"
+def _shutdown_pool_tree(old_pool):
+    if old_pool is None:
+        return
+    procs = list((getattr(old_pool, "_processes", None) or {}).values())
     try:
         old_pool.shutdown(wait=False, cancel_futures=True)
     except Exception:
         pass
+    for p in procs:
+        try:
+            if p.is_alive():
+                p.terminate()
+        except Exception:
+            pass
+
+
+def _get_assignable_gpu_tokens() -> list[str]:
+    global _cached_gpu_tokens
+    if _cached_gpu_tokens is not None:
+        return _cached_gpu_tokens
+    cvd = os.getenv("CUDA_VISIBLE_DEVICES")
+    if cvd is not None:
+        raw = cvd.strip()
+        if raw == "" or raw in ("-1", "NoDevFiles"):
+            _cached_gpu_tokens = []
+        else:
+            _cached_gpu_tokens = [t.strip() for t in raw.split(",") if t.strip()]
+        return _cached_gpu_tokens
+    try:
+        gpus = get_system_info().get("GPU") or []
+    except Exception:
+        gpus = []
+    _cached_gpu_tokens = [str(i) for i in range(len(gpus))]
+    return _cached_gpu_tokens
+
+
+def get_process_pool(gpu_token: str | None = None):
+    global process_pool
+    with pool_lock:
+        if gpu_token is not None:
+            pool = _gpu_pools.get(gpu_token)
+            if pool is None:
+                pool = _create_process_pool(max_workers=1, pinned_gpu_token=gpu_token)
+                _gpu_pools[gpu_token] = pool
+            return pool
+        if process_pool is None:
+            process_pool = _create_process_pool()
+        return process_pool
+
+
+def recreate_process_pool(reason: str, broken_pool=None, gpu_token: str | None = None):
+    """Self-heal a broken ProcessPoolExecutor safely (prevents thundering-herd pool destruction)."""
+    global process_pool
+    with pool_lock:
+        if gpu_token is not None:
+            current = _gpu_pools.get(gpu_token)
+            if broken_pool is not None and current is not broken_pool:
+                return current
+            old_pool = current
+            new_pool = _create_process_pool(max_workers=1, pinned_gpu_token=gpu_token)
+            _gpu_pools[gpu_token] = new_pool
+        else:
+            if broken_pool is not None and process_pool is not broken_pool:
+                return process_pool
+            old_pool = process_pool
+            new_pool = _create_process_pool()
+            process_pool = new_pool
+        state.heal_count += 1
+        state.last_heal_reason = f"ProcessPool recreated: {reason}"
+    _shutdown_pool_tree(old_pool)
     agent_log(f"[Self-Heal] {state.last_heal_reason}")
-    return process_pool
+    return new_pool
 
 
 def _next_gpu_id():
     global gpu_rr_counter
     if not GPU_PER_TASK:
         return None
-    try:
-        gpus = get_system_info().get("GPU") or []
-    except Exception:
-        gpus = []
-    if not gpus:
+    tokens = _get_assignable_gpu_tokens()
+    if not tokens:
         return None
     with gpu_rr_lock:
-        idx = gpu_rr_counter % len(gpus)
+        tok = tokens[gpu_rr_counter % len(tokens)]
         gpu_rr_counter += 1
-    return idx
+    return tok
 
 
 def _compute_discovery_proof(token: str, nonce: str, server_salt: str = "") -> str:
@@ -647,7 +731,7 @@ def _discovery_token_matches(info: dict, token: str, nonce: str) -> bool:
         return False
     pinned = _get_pinned_head_id()
     remote_head_id = str(info.get("headId") or "").strip()
-    if pinned and remote_head_id and not hmac.compare_digest(pinned, remote_head_id):
+    if pinned and (not remote_head_id or not hmac.compare_digest(pinned, remote_head_id)):
         return False
     proof = info.get("tokenProof")
     if isinstance(proof, str) and proof:
@@ -953,7 +1037,7 @@ def _handle_distributed_task(ws, data):
         gpu_id = _next_gpu_id()
         last_exc = None
         for attempt in range(2):
-            pool = get_process_pool()
+            pool = get_process_pool(gpu_token=gpu_id)
             try:
                 future = pool.submit(
                     run_distributed_callable,
@@ -978,13 +1062,19 @@ def _handle_distributed_task(ws, data):
                             "output": res.get("output", ""),
                             "error": res.get("error"),
                             "images": [],
+                            "result_json": res.get("result_json"),
                             "result_b64": res.get("result_b64"),
+                            "result_sig": res.get("result_sig"),
                         },
                     )
                 return
             except (concurrent.futures.process.BrokenProcessPool, EOFError, BrokenPipeError) as exc:
                 last_exc = exc
-                recreate_process_pool(f"{type(exc).__name__} on task {task_id}")
+                recreate_process_pool(
+                    f"{type(exc).__name__} on task {task_id}",
+                    broken_pool=pool,
+                    gpu_token=gpu_id,
+                )
             except Exception:
                 last_exc = None
                 if state.active_ws and state.is_connected:
@@ -1017,14 +1107,24 @@ def _handle_distributed_task(ws, data):
     threading.Thread(target=_run, daemon=True).start()
 
 
+def _is_safe_import_code(code_str: str) -> bool:
+    import ast
+
+    try:
+        tree = ast.parse(code_str, mode="exec")
+    except SyntaxError:
+        return False
+    return bool(tree.body) and all(isinstance(node, (ast.Import, ast.ImportFrom)) for node in tree.body)
+
+
 def process_queue_tasks():
-    global kernel_globals, TASK_THREAD_ID
+    global kernel_globals, TASK_THREAD_ID, _EXECUTING_CELL
     TASK_THREAD_ID = threading.get_ident()
     while True:
-        data = task_queue.get()
-        if data is None:
-            continue
         try:
+            data = task_queue.get()
+            if data is None:
+                continue
             ws = state.active_ws
             if not ws or not state.is_connected:
                 agent_log(f"Skipping task, ws closed: {data.get('type')}")
@@ -1032,6 +1132,7 @@ def process_queue_tasks():
 
             msg_type = data.get("type")
             agent_log(f"Executing: {msg_type}")
+            _EXECUTING_CELL = msg_type == "execute"
 
             if msg_type == "specs":
                 specs = get_system_info()
@@ -1147,9 +1248,9 @@ def process_queue_tasks():
 
             elif msg_type == "import_sync":
                 imports_code = (data.get("payload") or {}).get("imports", "")
-                if imports_code:
+                if imports_code and _is_safe_import_code(imports_code):
                     try:
-                        exec(imports_code, kernel_globals)
+                        exec(compile(imports_code, "<import_sync>", "exec"), kernel_globals)
                         agent_log(f"Synced imports:\n{imports_code}")
                     except Exception as e:
                         agent_log(f"Error syncing imports: {e}")
@@ -1172,6 +1273,8 @@ def process_queue_tasks():
 
         except BaseException as e:
             agent_log(f"Error processing task: {e}")
+        finally:
+            _EXECUTING_CELL = False
 
 
 def _handle_eviction(reason: str, ws=None):
@@ -1217,20 +1320,25 @@ def _dispatch_incoming_message(ws, message):
             return
         if msg_type == "interrupt":
             agent_log("Interrupt received!")
-            import ctypes
+            if TASK_THREAD_ID is not None and _EXECUTING_CELL:
+                import ctypes
 
-            res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                ctypes.c_long(TASK_THREAD_ID), ctypes.py_object(KeyboardInterrupt)
-            )
-            if res != 1:
-                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_long(TASK_THREAD_ID), 0)
+                set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
+                set_async_exc.argtypes = [ctypes.c_ulong, ctypes.py_object]
+                set_async_exc.restype = ctypes.c_int
+                res = set_async_exc(ctypes.c_ulong(TASK_THREAD_ID), ctypes.py_object(KeyboardInterrupt))
+                if res > 1:
+                    set_async_exc(ctypes.c_ulong(TASK_THREAD_ID), ctypes.py_object())
             return
         if msg_type == "cf_rpc_result":
             req_id = data.get("requestId")
             with pending_rpc_lock:
                 q = pending_rpcs.get(req_id)
             if q is not None:
-                q.put(data)
+                try:
+                    q.put_nowait(data)
+                except queue.Full:
+                    pass
             return
 
         if msg_type in ("patch_scan", "patch_apply", "ssm_run", "ssm_action"):
@@ -1422,10 +1530,18 @@ def run_lifecycle_hook(event: str, command: str, timeout: float = 15.0) -> bool:
 
 
 def _start_server_mode():
+    import ssl
     import websockets
 
     bind_host = LISTEN_HOST
-    agent_log(f"[Server Mode] Listening for Head connection on ws://{bind_host}:{LISTEN_PORT}")
+    tls_cert = os.getenv("CF_TLS_CERT", "").strip()
+    tls_key = os.getenv("CF_TLS_KEY", "").strip()
+    ssl_ctx = None
+    if tls_cert and tls_key:
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
+    scheme = "wss" if ssl_ctx else "ws"
+    agent_log(f"[Server Mode] Listening for Head connection on {scheme}://{bind_host}:{LISTEN_PORT}")
 
     async def handle_head(ws):
         headers = getattr(getattr(ws, "request", None), "headers", None) or getattr(ws, "request_headers", {})
@@ -1436,13 +1552,20 @@ def _start_server_mode():
 
         loop = asyncio.get_running_loop()
         adapter = _ServerWsAdapter(ws, loop)
+        prev_ws = state.active_ws
         state.is_connected = True
         state.active_ws = adapter
         state.server_url = f"listen://{bind_host}:{LISTEN_PORT}"
         state.last_heartbeat = time.time()
+        if prev_ws is not None and prev_ws is not adapter:
+            try:
+                prev_ws.close()
+            except Exception:
+                pass
 
         try:
-            await ws.send(json.dumps(_make_register_payload()))
+            reg_payload = await asyncio.to_thread(_make_register_payload)
+            await ws.send(json.dumps(reg_payload, allow_nan=False))
             _start_heartbeat_thread(adapter)
             agent_log("[Server Mode] Head connected and worker registered.")
 
@@ -1454,29 +1577,32 @@ def _start_server_mode():
             if state.active_ws is adapter:
                 state.is_connected = False
                 state.active_ws = None
-            with pending_rpc_lock:
-                for q in pending_rpcs.values():
-                    try:
-                        q.put_nowait({"statusCode": 503, "body": {"error": "Head disconnected"}})
-                    except Exception:
-                        pass
-            if ON_DISCONNECT_HOOK and not state.evicted:
-                threading.Thread(
-                    target=run_lifecycle_hook,
-                    args=("disconnect", ON_DISCONNECT_HOOK),
-                    daemon=True,
-                ).start()
+                with pending_rpc_lock:
+                    for q in pending_rpcs.values():
+                        try:
+                            q.put_nowait({"statusCode": 503, "body": {"error": "Head disconnected"}})
+                        except Exception:
+                            pass
+                if ON_DISCONNECT_HOOK and not state.evicted:
+                    threading.Thread(
+                        target=run_lifecycle_hook,
+                        args=("disconnect", ON_DISCONNECT_HOOK),
+                        daemon=True,
+                    ).start()
 
     async def run_ws_server():
         nonlocal bind_host
+        serve_kwargs = {"max_size": 64 * 1024 * 1024, "ping_interval": 15, "ping_timeout": 10}
+        if ssl_ctx is not None:
+            serve_kwargs["ssl"] = ssl_ctx
         try:
-            async with websockets.serve(handle_head, bind_host, LISTEN_PORT, max_size=64 * 1024 * 1024):
+            async with websockets.serve(handle_head, bind_host, LISTEN_PORT, **serve_kwargs):
                 await asyncio.Future()
         except OSError:
             if bind_host == "::":
                 agent_log("[Server Mode] IPv6 bind '::' unavailable; falling back to 0.0.0.0")
                 bind_host = "0.0.0.0"
-                async with websockets.serve(handle_head, bind_host, LISTEN_PORT, max_size=64 * 1024 * 1024):
+                async with websockets.serve(handle_head, bind_host, LISTEN_PORT, **serve_kwargs):
                     await asyncio.Future()
             else:
                 raise
@@ -1551,7 +1677,7 @@ def start_agent():
                 on_error=on_error,
                 on_close=on_close,
             )
-            ws.run_forever()
+            ws.run_forever(ping_interval=15, ping_timeout=10)
         except Exception as e:
             agent_log(f"Agent error: {e}")
 
@@ -1609,6 +1735,7 @@ def health():
     return jsonify(
         {
             "status": "evicted" if state.evicted else "ok",
+            "pid": os.getpid(),
             "node_id": NODE_ID,
             "mode": AGENT_MODE,
             "connected": state.is_connected,
@@ -1646,14 +1773,21 @@ def get_specs():
 
 
 def main():
+    if not CLUSTER_TOKEN or CLUSTER_TOKEN == "computefabric-lan-secret":
+        if os.getenv("CF_ALLOW_INSECURE_DEV", "false").strip().lower() != "true":
+            agent_log(
+                "[Security] Refusing to start worker without a non-default CF_CLUSTER_TOKEN."
+            )
+            raise SystemExit(2)
+
     threading.Thread(target=process_queue_tasks, daemon=True).start()
     threading.Thread(target=start_agent, daemon=True).start()
     threading.Thread(target=_self_heal_loop, daemon=True).start()
 
     port = int(os.getenv("PORT", 5000))
-    default_health_host = "127.0.0.1" if AGENT_MODE == "client" else "0.0.0.0"
-    health_host = os.getenv("CF_HEALTH_HOST", default_health_host).strip() or default_health_host
-    serve(app, host=health_host, port=port)
+    # Default health HTTP server to loopback in both client & server modes (override via CF_HEALTH_HOST=0.0.0.0)
+    health_host = os.getenv("CF_HEALTH_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    serve(app, host=health_host, port=port, threads=16)
 
 
 if __name__ == "__main__":

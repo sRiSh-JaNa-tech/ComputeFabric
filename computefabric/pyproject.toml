@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,11 +7,9 @@ name = "computefabric-cloud"
 version = "0.2.0"
 description = "Nonstop self-healing ComputeFabric worker package for cloud VMs and GPU clusters"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
-classifiers = [
-    "License :: OSI Approved :: Apache Software License",
-]
 dependencies = [
     "flask>=3.1.0,<4.0",
     "waitress>=3.0.2,<4.0",
@@ -23,6 +21,7 @@ dependencies = [
     "py-cpuinfo>=9.0.0,<10.0",
     "cloudpickle>=3.0.0,<4.0",
     "ipython>=8.20.0,<10.0",
+    "traitlets>=5.0.0,<6.0",
     "matplotlib>=3.8.0,<4.0",
 ]
 
