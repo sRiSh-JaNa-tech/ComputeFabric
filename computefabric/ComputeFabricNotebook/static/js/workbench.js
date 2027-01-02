@@ -2201,6 +2201,16 @@ function _buildRunMetricSparklineSvg(history) {
     return `<svg width="100%" height="${h}" viewBox="0 0 ${w} ${h}" style="margin-top:4px;display:block;"><polyline fill="none" stroke="var(--accent, #2563eb)" stroke-width="1.6" points="${coords}"/></svg>`;
 }
 
+async function copyArtifactRef(sha256) {
+    const snippet = `cf.get_blob(${JSON.stringify(String(sha256 || ""))})`;
+    try {
+        await navigator.clipboard.writeText(snippet);
+        showToast(`Copied ${snippet}`, 'success');
+    } catch {
+        showToast(`Copy failed: ${snippet}`, 'error');
+    }
+}
+
 async function openExperimentRunInSplit(runId) {
     try {
         const res = await fetch(`/api/runs/${encodeURIComponent(runId)}`);
@@ -2222,12 +2232,15 @@ async function openExperimentRunInSplit(runId) {
                     ? `${(a.sizeBytes / 1048576).toFixed(2)} MB`
                     : `${Math.max(1, Math.round((a.sizeBytes || 0) / 1024))} KB`;
                 const dlUrl = `/api/blobs/${encodeURIComponent(a.sha256)}`;
+                const extMatch = String(a.name || '').match(/\.([A-Za-z0-9]+)$/);
+                const fileType = extMatch ? extMatch[1].toUpperCase() : 'BIN';
+                const jsSha = escapeHtml(JSON.stringify(String(a.sha256 || '')));
                 return `
                     <tr>
-                        <td><code>${escapeHtml(a.name || a.sha256.slice(0, 12))}</code></td>
+                        <td><code>${escapeHtml(a.name || a.sha256.slice(0, 12))}</code> <span class="artifact-type-badge">${escapeHtml(fileType)}</span></td>
                         <td class="tabular">${escapeHtml(sz)}</td>
                         <td><code title="${escapeHtml(a.sha256)}">${escapeHtml(String(a.sha256 || '').slice(0, 12))}</code></td>
-                        <td><a class="mini-btn" href="${dlUrl}" download="${escapeHtml(a.name || 'artifact.bin')}" style="text-decoration:none;">Download</a></td>
+                        <td><a class="mini-btn" href="${dlUrl}" download="${escapeHtml(a.name || 'artifact.bin')}" style="text-decoration:none;">Download</a> <button type="button" class="mini-btn" onclick="copyArtifactRef(${jsSha})" title="Copy cf.get_blob reference">${CF_SVG_ICONS.copy} Copy Ref</button></td>
                     </tr>
                 `;
             }).join('')
