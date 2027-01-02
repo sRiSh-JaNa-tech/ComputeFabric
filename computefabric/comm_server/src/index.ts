@@ -3638,6 +3638,120 @@ app.get('/blobs', authMiddleware, (_req: Request, res: Response) => {
   res.json({ status: 'success', ...blobStore.listBlobs() });
 });
 
+app.post('/blobs/gc', authMiddleware, (req: Request, res: Response) => {
+  try {
+    const rawDryRun = req.body?.dryRun;
+    if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+      res.status(400).json({ status: 'error', error: 'dryRun must be a boolean' });
+      return;
+    }
+    const dryRun = rawDryRun === undefined ? true : rawDryRun;
+
+    // Only a JSON number is a grace window. null, [], "" and true all coerce to
+    // a number that would shrink or drop the window, and null is exactly what a
+    // client sends for "not set", so anything else falls back to the default.
+    const rawHours = req.body?.olderThanHours;
+    if (rawHours !== undefined && rawHours !== null && typeof rawHours !== 'number') {
+      res.status(400).json({ status: 'error', error: 'olderThanHours must be a number' });
+      return;
+    }
+    const olderThanHours =
+      typeof rawHours === 'number' && Number.isFinite(rawHours) && rawHours >= 0 ? rawHours : 24;
+    const graceMs = olderThanHours * 3600 * 1000;
+
+    const { blobs } = blobStore.listBlobs();
+    const now = Date.now();
+    const indexed = blobs.map((b) => ({
+      sha256: String(b.sha256 || '').trim().toLowerCase(),
+      sizeBytes: b.sizeBytes,
+    }));
+    const scanned = [...indexed, ...blobStore.listUnindexedBlobs()];
+
+    // Pass one: collect candidates, no writes at all. Dry runs stop here.
+    const referenced = store.getReferencedBlobIds();
+    const candidates: Array<{ sha256: string; sizeBytes: number }> = [];
+    for (const b of scanned) {
+      const sha = b.sha256;
+      if (!sha || referenced.has(sha)) continue;
+      const filePath = blobStore.getBlobPath(sha);
+      if (!filePath) continue;
+      // The grace window covers the gap between the file landing on disk
+      // (putStream) and its run_artifacts row being written: such a blob looks
+      // orphaned but is not. File mtime is the honest signal for that.
+      let mtimeMs = 0;
+      try {
+        mtimeMs = fs.statSync(filePath).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (now - mtimeMs < graceMs) continue;
+      candidates.push({ sha256: sha, sizeBytes: b.sizeBytes });
+    }
+
+    const candidateShas = candidates.map((c) => c.sha256);
+    const candidateBytes = candidates.reduce((sum, c) => sum + c.sizeBytes, 0);
+
+    if (dryRun) {
+      res.json({
+        status: 'success',
+        dryRun: true,
+        olderThanHours,
+        scannedCount: scanned.length,
+        candidates: candidateShas,
+        deletedCount: 0,
+        reclaimedBytes: candidateBytes,
+        sample: [],
+      });
+      return;
+    }
+
+    // Pass two: one fresh read of the reference set, then unlink. Both the read
+    // and every unlink are synchronous, so no request can write an artifact row
+    // between the check and the delete.
+    const referencedNow = store.getReferencedBlobIds();
+    const deleted: string[] = [];
+    let deletedCount = 0;
+    let reclaimedBytes = 0;
+    for (const c of candidates) {
+      if (referencedNow.has(c.sha256)) continue;
+      if (!blobStore.deleteBlob(c.sha256)) continue;
+      deletedCount += 1;
+      reclaimedBytes += c.sizeBytes;
+      if (deleted.length < 20) deleted.push(c.sha256);
+    }
+
+    // A failing audit write must not turn a successful sweep into a 500: the
+    // blobs are already gone and the caller would be told the opposite.
+    let auditLogged = false;
+    try {
+      store.appendAuditEvent({
+        actor: 'cluster-token',
+        role: 'unverified',
+        action: 'blobs_gc',
+        outcome: 'success',
+        details: { deletedCount, reclaimedBytes, olderThanHours, sample: deleted },
+      });
+      auditLogged = true;
+    } catch (auditErr: any) {
+      console.warn(`blob gc: audit write failed: ${String(auditErr?.message || auditErr)}`);
+    }
+
+    res.json({
+      status: 'success',
+      dryRun: false,
+      olderThanHours,
+      scannedCount: scanned.length,
+      candidates: candidateShas,
+      deletedCount,
+      reclaimedBytes,
+      sample: deleted,
+      auditLogged,
+    });
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', error: String(err?.message || err) });
+  }
+});
+
 app.post('/blobs', authMiddleware, async (req: Request, res: Response) => {
   try {
     const ct = String(req.headers['content-type'] || '').toLowerCase();

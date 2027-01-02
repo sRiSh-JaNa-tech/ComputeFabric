@@ -235,6 +235,30 @@ export class LocalBlobStore {
     return { totalBytes, blobs };
   }
 
+  /**
+   * Blob files on disk with no readable metadata sidecar, i.e. uploads that
+   * died between the file landing and the metadata being written. These are
+   * invisible to listBlobs() and would otherwise never be collected.
+   */
+  listUnindexedBlobs(): Array<{ sha256: string; sizeBytes: number }> {
+    const out: Array<{ sha256: string; sizeBytes: number }> = [];
+    try {
+      for (const fn of fs.readdirSync(this.rootDir)) {
+        if (!this.isValidSha256(fn)) continue;
+        if (this.getMeta(fn)) continue;
+        try {
+          const st = fs.statSync(path.join(this.rootDir, fn));
+          if (st.isFile()) out.push({ sha256: fn, sizeBytes: st.size });
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return out;
+  }
+
   deleteBlob(sha: string): boolean {
     const p = this.getBlobPath(sha);
     if (!p) return false;
