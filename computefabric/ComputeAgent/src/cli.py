@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import platform
 import shlex
@@ -249,7 +250,39 @@ def _cmd_cluster_up(args):
     return 0
 
 
-def _cmd_doctor(_args):
+def _doctor_report():
+    specs = _get_system_info()
+    cpu = specs.get("CPU") or {}
+    ram = specs.get("RAM") or {}
+    gpus = specs.get("GPU") or []
+    cuda_ver = _detect_cuda_version() if gpus else None
+    modules = {}
+    for mod in ("flask", "waitress", "websockets", "websocket", "cloudpickle", "psutil", "pynvml", "torch"):
+        try:
+            imported = __import__(mod)
+            entry = {"status": "ok"}
+            if mod == "torch":
+                entry["cuda"] = bool(imported.cuda.is_available())
+                entry["devices"] = imported.cuda.device_count()
+        except ImportError:
+            entry = {"status": "optional" if mod in ("torch", "pynvml") else "missing"}
+        modules[mod] = entry
+    return {
+        "python": {"version": platform.python_version(), "executable": sys.executable},
+        "os": {"system": platform.system(), "release": platform.release(), "machine": platform.machine()},
+        "cpu": cpu,
+        "ram": {**ram, "totalGB": round((ram.get("total") or 0) / (1024 ** 3), 2), "freeGB": round((ram.get("free") or 0) / (1024 ** 3), 2)},
+        "gpus": gpus,
+        "cudaDriver": cuda_ver,
+        "recommendedPytorchTag": _select_pytorch_cuda_tag(cuda_ver),
+        "modules": modules,
+    }
+
+
+def _cmd_doctor(args):
+    if getattr(args, "json_output", False):
+        print(json.dumps(_doctor_report(), indent=2, default=str))
+        return 0
     specs = _get_system_info()
     cpu = specs.get("CPU") or {}
     ram = specs.get("RAM") or {}
@@ -473,6 +506,7 @@ def main(argv=None):
     p_cup.set_defaults(func=_cmd_cluster_up)
 
     p_doc = sub.add_parser("doctor", help="Inspect CPU, RAM, NVIDIA GPUs, and Python packages")
+    p_doc.add_argument("--json", dest="json_output", action="store_true", help="Output diagnostics as JSON")
     p_doc.set_defaults(func=_cmd_doctor)
 
     p_gpu = sub.add_parser("install-gpu", help="Auto-detect NVIDIA CUDA driver and install CUDA-enabled PyTorch")
