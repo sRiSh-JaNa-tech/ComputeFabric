@@ -127,13 +127,13 @@
                 <!-- Immediate Install Box -->
                 <div class="hero-install-box" data-tab-group>
                     <div class="install-box-tabs" role="tablist" aria-label="Install method">
-                        <button type="button" class="install-tab-btn active" role="tab" aria-selected="true" data-tab-btn="win">Windows</button>
-                        <button type="button" class="install-tab-btn" role="tab" aria-selected="false" data-tab-btn="macos">macOS</button>
-                        <button type="button" class="install-tab-btn" role="tab" aria-selected="false" data-tab-btn="linux">Linux</button>
-                        <button type="button" class="install-tab-btn" role="tab" aria-selected="false" data-tab-btn="docker">Docker</button>
+                        <button type="button" class="install-tab-btn active" id="install-tab-win" role="tab" aria-selected="true" aria-controls="install-panel-win" data-tab-btn="win">Windows</button>
+                        <button type="button" class="install-tab-btn" id="install-tab-macos" role="tab" aria-selected="false" aria-controls="install-panel-macos" tabindex="-1" data-tab-btn="macos">macOS</button>
+                        <button type="button" class="install-tab-btn" id="install-tab-linux" role="tab" aria-selected="false" aria-controls="install-panel-linux" tabindex="-1" data-tab-btn="linux">Linux</button>
+                        <button type="button" class="install-tab-btn" id="install-tab-docker" role="tab" aria-selected="false" aria-controls="install-panel-docker" tabindex="-1" data-tab-btn="docker">Docker</button>
                     </div>
 
-                    <div class="install-box-panel active" data-tab-panel="win">
+                    <div class="install-box-panel active" id="install-panel-win" role="tabpanel" aria-labelledby="install-tab-win" tabindex="0" data-tab-panel="win">
                         <p class="install-box-note">One-click Windows installer — bundles Python 3.11 &amp; Node.js 22 with zero prerequisites:</p>
                         <div class="code-block" style="margin:0;">
                             <div class="code-block-header">
@@ -150,7 +150,7 @@
                         </div>
                     </div>
 
-                    <div class="install-box-panel" data-tab-panel="macos">
+                    <div class="install-box-panel" id="install-panel-macos" role="tabpanel" aria-labelledby="install-tab-macos" tabindex="0" hidden data-tab-panel="macos">
                         <p class="install-box-note">Native macOS <code>.dmg</code> app bundle — bundles Python 3.11 &amp; Node.js 22 (zero prerequisites):</p>
                         <div class="code-block" style="margin:0;">
                             <div class="code-block-header">
@@ -167,7 +167,7 @@
                         </div>
                     </div>
 
-                    <div class="install-box-panel" data-tab-panel="linux">
+                    <div class="install-box-panel" id="install-panel-linux" role="tabpanel" aria-labelledby="install-tab-linux" tabindex="0" hidden data-tab-panel="linux">
                         <p class="install-box-note">Self-contained Linux setup — bundles Python 3.11 &amp; Node.js 22 with Desktop menu icon:</p>
                         <div class="code-block" style="margin:0;">
                             <div class="code-block-header">
@@ -184,7 +184,7 @@ chmod +x ComputeFabric-Setup-linux-x86_64.run
                         </div>
                     </div>
 
-                    <div class="install-box-panel" data-tab-panel="docker">
+                    <div class="install-box-panel" id="install-panel-docker" role="tabpanel" aria-labelledby="install-tab-docker" tabindex="0" hidden data-tab-panel="docker">
                         <p class="install-box-note">Start the Head computer with a single Docker Compose command:</p>
                         <div class="code-block" style="margin:0;">
                             <div class="code-block-header">

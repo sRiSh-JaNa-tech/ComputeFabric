@@ -270,11 +270,11 @@ cd ComputeFabric/computefabric</code></pre>
                 </p>
 
                 <div class="os-tabs" data-tab-group>
-                    <div class="os-tab-bar" role="tablist">
-                        <button type="button" class="os-tab-btn active" role="tab" aria-selected="true" data-tab-btn="native-win">Windows (PowerShell)</button>
-                        <button type="button" class="os-tab-btn" role="tab" aria-selected="false" data-tab-btn="native-unix">macOS &amp; Linux</button>
+                    <div class="os-tab-bar" role="tablist" aria-label="Desktop app installation">
+                        <button type="button" class="os-tab-btn active" id="install-tab-native-win" role="tab" aria-selected="true" aria-controls="install-panel-native-win" data-tab-btn="native-win">Windows (PowerShell)</button>
+                        <button type="button" class="os-tab-btn" id="install-tab-native-unix" role="tab" aria-selected="false" aria-controls="install-panel-native-unix" tabindex="-1" data-tab-btn="native-unix">macOS &amp; Linux</button>
                     </div>
-                    <div class="os-tab-panel active" data-tab-panel="native-win">
+                    <div class="os-tab-panel active" id="install-panel-native-win" role="tabpanel" aria-labelledby="install-tab-native-win" tabindex="0" data-tab-panel="native-win">
                         <p style="margin-bottom:0.75rem;">
                             <strong>Fastest path:</strong> Download and run <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-win-x64.exe" class="text-link">ComputeFabric-Setup-win-x64.exe</a>.
                             If you prefer installing from source in PowerShell instead:
@@ -294,7 +294,7 @@ pip install -e .
 python -m computefabric_app start</code></pre>
                         </div>
                     </div>
-                    <div class="os-tab-panel" data-tab-panel="native-unix">
+                    <div class="os-tab-panel" id="install-panel-native-unix" role="tabpanel" aria-labelledby="install-tab-native-unix" tabindex="0" hidden data-tab-panel="native-unix">
                         <p style="margin-bottom:0.75rem;">
                             <strong>Fastest path:</strong> Download the self-contained
                             <a href="https://github.com/sRiSh-JaNa-tech/ComputeFabric/releases/latest/download/ComputeFabric-Setup-macos-arm64.dmg" class="text-link">macOS Apple Silicon (.dmg)</a>,
@@ -393,11 +393,11 @@ docker compose -f docker-compose.head.yml up --build -d</code></pre>
 
                 <h3>Method A: Docker Worker Container</h3>
                 <div class="os-tabs" data-tab-group>
-                    <div class="os-tab-bar" role="tablist">
-                        <button type="button" class="os-tab-btn active" role="tab" aria-selected="true" data-tab-btn="lan-win">Windows PowerShell</button>
-                        <button type="button" class="os-tab-btn" role="tab" aria-selected="false" data-tab-btn="lan-unix">macOS &amp; Linux</button>
+                    <div class="os-tab-bar" role="tablist" aria-label="LAN worker connection">
+                        <button type="button" class="os-tab-btn active" id="install-tab-lan-win" role="tab" aria-selected="true" aria-controls="install-panel-lan-win" data-tab-btn="lan-win">Windows PowerShell</button>
+                        <button type="button" class="os-tab-btn" id="install-tab-lan-unix" role="tab" aria-selected="false" aria-controls="install-panel-lan-unix" tabindex="-1" data-tab-btn="lan-unix">macOS &amp; Linux</button>
                     </div>
-                    <div class="os-tab-panel active" data-tab-panel="lan-win">
+                    <div class="os-tab-panel active" id="install-panel-lan-win" role="tabpanel" aria-labelledby="install-tab-lan-win" tabindex="0" data-tab-panel="lan-win">
                         <div class="code-block">
                             <div class="code-block-header">
                                 <span>PowerShell (on worker laptop inside computefabric\)</span>
@@ -413,7 +413,7 @@ $env:WORKER_MEMORY = "4G"
 docker compose -f docker-compose.worker.yml up --build -d</code></pre>
                         </div>
                     </div>
-                    <div class="os-tab-panel" data-tab-panel="lan-unix">
+                    <div class="os-tab-panel" id="install-panel-lan-unix" role="tabpanel" aria-labelledby="install-tab-lan-unix" tabindex="0" hidden data-tab-panel="lan-unix">
                         <div class="code-block">
                             <div class="code-block-header">
                                 <span>Bash / Zsh (on worker laptop inside computefabric/)</span>
@@ -459,14 +459,14 @@ cf-cloud-worker run --mode client --head-url auto --token "&lt;YOUR_CLUSTER_TOKE
                 <p>No <code>git clone</code> needed — pick the package format that best matches your cloud VM or GPU environment:</p>
 
                 <div class="os-tabs" data-tab-group>
-                    <div class="os-tab-bar" role="tablist">
-                        <button type="button" class="os-tab-btn active" role="tab" aria-selected="true" data-tab-btn="cloud-run">Linux .run (Any Distro)</button>
-                        <button type="button" class="os-tab-btn" role="tab" aria-selected="false" data-tab-btn="cloud-deb">Ubuntu / Debian (.deb)</button>
-                        <button type="button" class="os-tab-btn" role="tab" aria-selected="false" data-tab-btn="cloud-whl">Python Wheel (CUDA/Conda)</button>
-                        <button type="button" class="os-tab-btn" role="tab" aria-selected="false" data-tab-btn="cloud-npm">npm / npx CLI</button>
+                    <div class="os-tab-bar" role="tablist" aria-label="Cloud worker installation">
+                        <button type="button" class="os-tab-btn active" id="install-tab-cloud-run" role="tab" aria-selected="true" aria-controls="install-panel-cloud-run" data-tab-btn="cloud-run">Linux .run (Any Distro)</button>
+                        <button type="button" class="os-tab-btn" id="install-tab-cloud-deb" role="tab" aria-selected="false" aria-controls="install-panel-cloud-deb" tabindex="-1" data-tab-btn="cloud-deb">Ubuntu / Debian (.deb)</button>
+                        <button type="button" class="os-tab-btn" id="install-tab-cloud-whl" role="tab" aria-selected="false" aria-controls="install-panel-cloud-whl" tabindex="-1" data-tab-btn="cloud-whl">Python Wheel (CUDA/Conda)</button>
+                        <button type="button" class="os-tab-btn" id="install-tab-cloud-npm" role="tab" aria-selected="false" aria-controls="install-panel-cloud-npm" tabindex="-1" data-tab-btn="cloud-npm">npm / npx CLI</button>
                     </div>
 
-                    <div class="os-tab-panel active" data-tab-panel="cloud-run">
+                    <div class="os-tab-panel active" id="install-panel-cloud-run" role="tabpanel" aria-labelledby="install-tab-cloud-run" tabindex="0" data-tab-panel="cloud-run">
                         <p style="margin-bottom:0.6rem;"><strong>Zero prerequisites (bundles Python 3.11 + NVIDIA GPU telemetry):</strong> works on Ubuntu, Amazon Linux, RHEL, Rocky, and Fedora without root or Python.</p>
                         <div class="code-block">
                             <div class="code-block-header">
@@ -487,7 +487,7 @@ sudo ./computefabric-agent-linux-x86_64.run --install-service --token "&lt;YOUR_
                         </div>
                     </div>
 
-                    <div class="os-tab-panel" data-tab-panel="cloud-deb">
+                    <div class="os-tab-panel" id="install-panel-cloud-deb" role="tabpanel" aria-labelledby="install-tab-cloud-deb" tabindex="0" hidden data-tab-panel="cloud-deb">
                         <p style="margin-bottom:0.6rem;">Self-contained Debian/Ubuntu package installed under <code>/opt/computefabric-agent</code> with zero host Python PEP 668 conflicts and a ready-to-enable <code>systemd</code> unit.</p>
                         <div class="code-block">
                             <div class="code-block-header">
@@ -508,7 +508,7 @@ cf-cloud-worker run --mode server --listen-port 8765 --token "&lt;YOUR_CLUSTER_T
                         </div>
                     </div>
 
-                    <div class="os-tab-panel" data-tab-panel="cloud-whl">
+                    <div class="os-tab-panel" id="install-panel-cloud-whl" role="tabpanel" aria-labelledby="install-tab-cloud-whl" tabindex="0" hidden data-tab-panel="cloud-whl">
                         <p style="margin-bottom:0.6rem;"><strong>Best for pre-configured GPU images</strong> (AWS Deep Learning AMI, RunPod, Vast.ai, Lambda Labs, Conda PyTorch) — installs directly into your existing CUDA PyTorch environment.</p>
                         <div class="code-block">
                             <div class="code-block-header">
@@ -526,7 +526,7 @@ cf-cloud-worker run --mode server --listen-port 8765 --token "&lt;YOUR_CLUSTER_T
                         </div>
                     </div>
 
-                    <div class="os-tab-panel" data-tab-panel="cloud-npm">
+                    <div class="os-tab-panel" id="install-panel-cloud-npm" role="tabpanel" aria-labelledby="install-tab-cloud-npm" tabindex="0" hidden data-tab-panel="cloud-npm">
                         <p style="margin-bottom:0.6rem;">One-line Node.js CLI — automatically detects active Conda/PyTorch CUDA environments (or fetches the self-contained Linux agent if Python is missing) and auto-enables GPU pinning.</p>
                         <div class="code-block">
                             <div class="code-block-header">
