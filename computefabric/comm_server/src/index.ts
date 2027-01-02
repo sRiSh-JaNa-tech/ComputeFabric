@@ -10,6 +10,7 @@ import fs from 'fs';
 import ITask from './schema/Task';
 import { CloudNodeHooks, CloudNodeRecord, SqliteStateStore } from './store/sqliteStore';
 import { LocalBlobStore } from './store/blobStore';
+import { createS3Presigner, MAX_S3_PUT_BYTES, type PresignedUpload } from './store/s3Presign';
 import { buildAgentBundleTarGz, evaluateNodeCompliance, isValidPackageSpec } from './opsUtils';
 import {
   hasActiveHooks,
@@ -63,6 +64,25 @@ const store = new SqliteStateStore(SQLITE_DB_PATH);
 const blobStore = new LocalBlobStore(
   SQLITE_DB_PATH === ':memory:' ? path.join(process.cwd(), 'data') : path.dirname(SQLITE_DB_PATH)
 );
+const s3Presigner = createS3Presigner(process.env);
+
+/**
+ * Where to upload a blob to, or `null` if it has to go through the Head.
+ * Throws if the request is invalid.
+ */
+function presignBlobUpload(sha256: unknown, sizeBytes: unknown): PresignedUpload | null {
+  const sha = String(sha256 || '').trim().toLowerCase();
+  if (!blobStore.isValidSha256(sha)) throw new Error('Invalid SHA-256 hash');
+  if (typeof sizeBytes !== 'number' || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
+    throw new Error('Invalid sizeBytes');
+  }
+  if (!s3Presigner) return null;
+  if (sizeBytes > MAX_S3_PUT_BYTES) {
+    throw new Error(`Blob exceeds the S3 limit for one upload (${MAX_S3_PUT_BYTES} bytes)`);
+  }
+  return s3Presigner.upload(sha, sizeBytes);
+}
+
 const HEAD_ID = store.getOrCreateHeadId();
 if (String(process.env.CF_PERSIST_SESSION_VARS || 'false').trim().toLowerCase() !== 'true') {
   const cleared = store.clearEphemeralSessionState();
@@ -2623,10 +2643,18 @@ function attachSocketHandlers(
                 });
                 reply({ status: 'success', blob: meta });
               }
+            } else if (action === 'blob_presign') {
+              try {
+                reply({ status: 'success', upload: presignBlobUpload(rpcPayload.sha256, rpcPayload.sizeBytes) });
+              } catch (err: any) {
+                reply({ error: String(err?.message || err) }, 400);
+              }
             } else if (action === 'blob_get') {
               const sha = String(rpcPayload.sha256 || '').trim().toLowerCase();
               const meta = blobStore.getMeta(sha);
-              if (!meta) {
+              if (!meta && s3Presigner && blobStore.isValidSha256(sha)) {
+                reply({ status: 'success', downloadUrl: s3Presigner.downloadUrl(sha) });
+              } else if (!meta) {
                 reply({ error: 'Blob not found' }, 404);
               } else {
                 const buf = blobStore.readBlobBuffer(sha, 16 * 1024 * 1024);
@@ -3674,6 +3702,17 @@ app.post('/blobs', authMiddleware, async (req: Request, res: Response) => {
   }
 });
 
+// Returns `upload: null` without S3. The client then sends the blob to PUT /blobs/:sha256.
+app.post('/blobs/presign', authMiddleware, (req: Request, res: Response) => {
+  try {
+    const upload = presignBlobUpload(req.body?.sha256, req.body?.sizeBytes);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ status: 'success', upload });
+  } catch (err: any) {
+    res.status(400).json({ status: 'error', error: String(err?.message || err) });
+  }
+});
+
 app.put('/blobs/:sha256', authMiddleware, async (req: Request<{ sha256: string }>, res: Response) => {
   try {
     const expectedSha256 = String(req.params.sha256 || '').trim().toLowerCase();
@@ -3697,6 +3736,11 @@ app.get('/blobs/:sha256', authMiddleware, (req: Request<{ sha256: string }>, res
   const s3Base = (process.env.CF_ARTIFACT_STORE_S3_URL || '').trim().replace(/\/$/, '');
   const blobPath = blobStore.getBlobPath(sha);
   if (!blobPath) {
+    if (s3Presigner && blobStore.isValidSha256(sha)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.redirect(302, s3Presigner.downloadUrl(sha));
+      return;
+    }
     if (s3Base && blobStore.isValidSha256(sha)) {
       res.redirect(302, `${s3Base}/${sha}`);
       return;

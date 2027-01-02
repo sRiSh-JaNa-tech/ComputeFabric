@@ -15,6 +15,23 @@ import cloudpickle
 import requests
 
 
+def _send_to_bucket(method: str, url: str, headers: dict = None, body=None):
+    """Talk to a storage bucket through a presigned URL.
+
+    Errors do not contain the URL, because its signature gives access to the blob. The
+    Head's auth headers must not be added here: they are not for the bucket.
+    """
+    try:
+        resp = requests.request(method, url, headers=headers, data=body, stream=True, timeout=(10, 300))
+    except requests.RequestException as e:
+        raise RuntimeError(f"Could not reach the blob storage bucket ({type(e).__name__})") from None
+    if not resp.ok:
+        resp.close()
+        what = "Upload to" if method == "PUT" else "Download from"
+        raise RuntimeError(f"{what} the blob storage bucket failed (HTTP {resp.status_code})")
+    return resp
+
+
 def _encode_json_safe(val):
     """Encode common Python return values without pickle; raise TypeError if unsupported."""
     if val is None or isinstance(val, (bool, int, str)):
@@ -485,19 +502,34 @@ class ComputeFabricRuntime:
     # ── Content-Addressed Blob / Artifact Store API ──────────────────────────
 
     def put_blob(self, path_or_bytes, name: str = None, mime_type: str = None) -> dict:
-        """Upload a local file or bytes to the content-addressed Head blob store."""
-        import mimetypes
+        """Upload a local file or bytes to the content-addressed blob store.
+
+        The data goes straight to the S3 bucket if the Head has one, otherwise to the Head.
+        """
+        import io
 
         if isinstance(path_or_bytes, (bytes, bytearray)):
-            raw = bytes(path_or_bytes)
+            source = io.BytesIO(path_or_bytes)
             blob_name = name or "blob.bin"
         else:
             fpath = os.path.realpath(str(path_or_bytes))
-            with open(fpath, "rb") as fh:
-                raw = fh.read()
+            source = open(fpath, "rb")
             blob_name = name or os.path.basename(fpath)
+        with source:
+            return self._put_blob_stream(source, blob_name, mime_type)
 
-        sha = hashlib.sha256(raw).hexdigest()
+    def _put_blob_stream(self, source, blob_name: str, mime_type: str = None) -> dict:
+        import mimetypes
+
+        digest = hashlib.sha256()
+        size = 0
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+            size += len(chunk)
+        sha = digest.hexdigest()
+        source.seek(0)
+        # requests sends an empty file with chunked encoding, which has no length.
+        body = source if size else b""
         ct = mime_type or mimetypes.guess_type(blob_name)[0] or "application/octet-stream"
         headers = {
             **self._headers(),
@@ -505,21 +537,41 @@ class ComputeFabricRuntime:
             "X-CF-Blob-Name": blob_name,
             "X-CF-SHA256": sha,
         }
-        resp = requests.put(
-            f"{self.comm_server_url}/blobs/{sha}",
-            headers=headers,
-            data=raw,
-            timeout=120,
-        )
-        resp.raise_for_status()
-        meta = resp.json().get("blob") or {"sha256": sha, "sizeBytes": len(raw), "name": blob_name, "mimeType": ct}
+        upload = self._presign_upload(sha, size)
+        if upload:
+            _send_to_bucket("PUT", upload["url"], {**upload["headers"], "Content-Type": ct}, body).close()
+            meta = {"sha256": sha, "sizeBytes": size, "name": blob_name, "mimeType": ct}
+        else:
+            resp = requests.put(
+                f"{self.comm_server_url}/blobs/{sha}",
+                headers=headers,
+                data=body,
+                timeout=120,
+            )
+            resp.raise_for_status()
+            meta = resp.json().get("blob") or {"sha256": sha, "sizeBytes": size, "name": blob_name, "mimeType": ct}
         return {
             "__cf_blob__": meta["sha256"],
             "sha256": meta["sha256"],
-            "sizeBytes": meta.get("sizeBytes", len(raw)),
+            "sizeBytes": meta.get("sizeBytes", size),
             "name": meta.get("name", blob_name),
             "mimeType": meta.get("mimeType", ct),
         }
+
+    def _presign_upload(self, sha: str, size: int):
+        """A presigned upload, or None if the blob has to go through the Head."""
+        resp = requests.post(
+            f"{self.comm_server_url}/blobs/presign",
+            headers=self._headers(),
+            json={"sha256": sha, "sizeBytes": size},
+            timeout=10,
+        )
+        if resp.status_code == 404:  # a Head from before this endpoint existed
+            return None
+        if resp.status_code == 400:
+            raise RuntimeError(resp.json().get("error") or "The Head refused the upload")
+        resp.raise_for_status()
+        return resp.json().get("upload")
 
     def get_blob(self, blob_ref, dest_path: str = None, as_bytes: bool = False):
         """Download and SHA-256 verify a blob from the Head store (cached locally)."""
@@ -538,7 +590,13 @@ class ComputeFabricRuntime:
                 headers=self._headers(),
                 stream=True,
                 timeout=120,
+                allow_redirects=False,
             )
+            if resp.is_redirect:
+                # Followed by hand, so that the cluster token is not sent to the bucket.
+                location = requests.compat.urljoin(resp.url, resp.headers["Location"])
+                resp.close()
+                resp = _send_to_bucket("GET", location)
             resp.raise_for_status()
             tmp_path = f"{cache_path}.{uuid.uuid4().hex[:6]}.tmp"
             h = hashlib.sha256()
