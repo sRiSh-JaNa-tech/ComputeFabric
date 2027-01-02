@@ -1177,6 +1177,36 @@ export class SqliteStateStore {
     };
   }
 
+  /**
+   * Every blob id / SHA-256 that some run artifact still points at. Blob GC
+   * treats anything outside this set as a collection candidate.
+   */
+  getReferencedBlobIds(): Set<string> {
+    const rows = this.db
+      .prepare('SELECT blob_id, sha256 FROM run_artifacts')
+      .all() as Array<{ blob_id?: string | null; sha256?: string | null }>;
+    const refs = new Set<string>();
+    for (const r of rows) {
+      const blobId = String(r.blob_id || '').trim().toLowerCase();
+      const sha = String(r.sha256 || '').trim().toLowerCase();
+      if (blobId) refs.add(blobId);
+      if (sha) refs.add(sha);
+    }
+    // Shard results are not artifacts, but they can hold a blob reference a
+    // paused batch still needs: map_parquet uploads shard inputs with put_blob
+    // and never registers them in run_artifacts, and a shard function can hand
+    // a blob ref back in result_json. Any SHA-256 in a result is a reference.
+    const shards = this.db
+      .prepare("SELECT result_json FROM batch_shards WHERE result_json IS NOT NULL")
+      .all() as Array<{ result_json?: string | null }>;
+    for (const row of shards) {
+      const found = String(row.result_json || '').match(/[0-9a-fA-F]{64}/g);
+      if (!found) continue;
+      for (const sha of found) refs.add(sha.toLowerCase());
+    }
+    return refs;
+  }
+
   getRunArtifacts(runId: string) {
     const rows = this.db
       .prepare('SELECT * FROM run_artifacts WHERE run_id = ? ORDER BY created_at DESC')

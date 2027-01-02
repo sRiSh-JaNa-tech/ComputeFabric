@@ -853,6 +853,7 @@ def _check_rbac_authorization(role: str, method: str, path: str) -> bool:
             "/api/ssm/nodes/",
             "/api/ssm/params/value",
             "/api/audit/",
+            "/api/blobs/gc",
             "/api/patch/apply",
             "/api/patch/rollback",
             "/api/app/shutdown",
@@ -1873,6 +1874,35 @@ def api_batch_detail(batch_id):
 @app.route("/api/blobs", methods=["GET"])
 def api_blobs_list():
     return _proxy_comm("GET", "/blobs")
+
+
+@app.route("/api/blobs/gc", methods=["POST"])
+def api_blobs_gc():
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({"status": "error", "error": "request body must be a JSON object"}), 400
+    payload = {}
+    if body.get("dryRun") is not None:
+        if not isinstance(body.get("dryRun"), bool):
+            return jsonify({"status": "error", "error": "dryRun must be a boolean"}), 400
+        payload["dryRun"] = body["dryRun"]
+    # null means "not set", which is what a client sends for an optional field.
+    # Pass it through as absent so CommServer applies its default grace window.
+    if body.get("olderThanHours") is not None:
+        hours = body.get("olderThanHours")
+        if (
+            isinstance(hours, bool)
+            or not isinstance(hours, (int, float))
+            or not math.isfinite(hours)
+            or hours < 0
+        ):
+            return jsonify(
+                {"status": "error", "error": "olderThanHours must be a finite number >= 0"}
+            ), 400
+        payload["olderThanHours"] = float(hours)
+    return _proxy_comm("POST", "/blobs/gc", json_body=payload, timeout=120)
 
 
 @app.route("/api/blobs/<sha256>", methods=["GET", "DELETE"])
