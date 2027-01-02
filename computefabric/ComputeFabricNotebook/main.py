@@ -1881,18 +1881,35 @@ def api_blob_item(sha256):
     if request.method == "DELETE":
         return _proxy_comm("DELETE", f"/blobs/{safe_sha}")
     try:
-        resp = requests.get(f"{COMM_SERVER_URL}/blobs/{safe_sha}", headers=_comm_headers(), timeout=60)
+        resp = requests.get(
+            f"{COMM_SERVER_URL}/blobs/{safe_sha}",
+            headers=_comm_headers(),
+            timeout=60,
+            stream=True,
+            allow_redirects=False,
+        )
+        if resp.is_redirect:
+            # Followed by hand, so that the cluster token is not sent to the bucket.
+            location = urllib.parse.urljoin(resp.url, resp.headers["Location"])
+            resp.close()
+            resp = requests.get(location, timeout=60, stream=True)
+            if not resp.ok:
+                resp.close()
+                error = f"Download from the blob storage bucket failed (HTTP {resp.status_code})"
+                return jsonify({"status": "error", "error": error}), 404 if resp.status_code == 404 else 502
         ct = (resp.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip().lower()
         # Never execute uploaded HTML/SVG/JS inline in the authenticated Notebook origin
         if ct in ("text/html", "application/xhtml+xml", "image/svg+xml", "text/javascript", "application/javascript"):
             ct = "application/octet-stream"
-        out = Response(resp.content, status=resp.status_code, content_type=ct)
+        out = Response(resp.iter_content(chunk_size=1024 * 256), status=resp.status_code, content_type=ct)
+        out.call_on_close(resp.close)
         out.headers["X-Content-Type-Options"] = "nosniff"
         if resp.status_code == 200:
             out.headers["Content-Disposition"] = f'attachment; filename="{safe_sha[:16]}.bin"'
         return out
-    except Exception as e:
-        return jsonify({"status": "error", "error": f"CommServer unavailable: {e}"}), 502
+    except requests.RequestException as e:
+        # The message could contain a presigned URL.
+        return jsonify({"status": "error", "error": f"Blob store unavailable ({type(e).__name__})"}), 502
 
 
 @app.route("/api/orchestrate/torchrun", methods=["POST"])

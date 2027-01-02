@@ -2,6 +2,11 @@
 
 All notable changes to **ComputeFabric** are documented in this file.
 
+## [Unreleased]
+
+- **Direct S3 Blob Transfers**: With `CF_S3_ENDPOINT`, `CF_S3_BUCKET`, `CF_S3_REGION`, `CF_S3_ACCESS_KEY_ID` and `CF_S3_SECRET_ACCESS_KEY` set, `cf.put_blob()` and `cf.get_blob()` transfer data directly between the notebook or worker and an S3-compatible bucket (AWS S3, MinIO, Cloudflare R2) through presigned URLs. Files are streamed instead of read into memory.
+- **Cluster Token Kept From Redirect Targets**: Blob downloads no longer send `X-CF-Token` to the bucket behind a redirect.
+
 ## [0.2.0] - 2026-12-29
 
 ### Distributed ML & Data Workflows

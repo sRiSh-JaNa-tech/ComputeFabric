@@ -2,15 +2,34 @@ import base64
 import concurrent.futures
 import hashlib
 import hmac
+import http.client
 import inspect
 import math
 import os
 import sys
 import textwrap
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 import cloudpickle
+
+
+def _open_bucket_url(method: str, url: str, headers: dict = None, body=None):
+    """Talk to a storage bucket through a presigned URL.
+
+    Errors do not contain the URL, because its signature gives access to the blob.
+    """
+    what = "Upload to" if method == "PUT" else "Download from"
+    try:
+        request = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+        return urllib.request.urlopen(request, timeout=300)
+    except urllib.error.HTTPError as e:
+        e.close()
+        raise RuntimeError(f"{what} the blob storage bucket failed (HTTP {e.code})") from None
+    except (OSError, http.client.HTTPException) as e:
+        raise RuntimeError(f"Could not reach the blob storage bucket ({type(e).__name__})") from None
 
 
 def _decode_json_safe(val):
@@ -335,16 +354,42 @@ class WorkerComputeFabricRuntime:
         return res
 
     def put_blob(self, path_or_bytes, name: str = None, mime_type: str = None) -> dict:
-        """Upload bytes or a local file to the Head content-addressed blob store over RPC."""
+        """Upload bytes or a local file to the content-addressed blob store.
+
+        The data goes straight to the S3 bucket if the Head has one, otherwise to the Head over RPC.
+        """
+        import io
+
         if isinstance(path_or_bytes, (bytes, bytearray)):
-            raw = bytes(path_or_bytes)
+            source = io.BytesIO(path_or_bytes)
             blob_name = name or "blob.bin"
         else:
             fpath = os.path.realpath(str(path_or_bytes))
-            with open(fpath, "rb") as fh:
-                raw = fh.read()
+            source = open(fpath, "rb")
             blob_name = name or os.path.basename(fpath)
-        sha = hashlib.sha256(raw).hexdigest()
+        with source:
+            return self._put_blob_stream(source, blob_name, mime_type)
+
+    def _put_blob_stream(self, source, blob_name: str, mime_type: str = None) -> dict:
+        digest = hashlib.sha256()
+        size = 0
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+            size += len(chunk)
+        sha = digest.hexdigest()
+        source.seek(0)
+        try:
+            upload = self._rpc_call("blob_presign", {"sha256": sha, "sizeBytes": size}, timeout=15).get("upload")
+        except RuntimeError as e:
+            if "Unknown cf_rpc action" not in str(e):
+                raise
+            upload = None  # a Head from before this action existed
+        if upload:
+            ct = mime_type or "application/octet-stream"
+            _open_bucket_url("PUT", upload["url"], {**upload["headers"], "Content-Type": ct}, source).close()
+            return {"__cf_blob__": sha, "sha256": sha, "sizeBytes": size, "name": blob_name, "mimeType": ct}
+
+        raw = source.read()
         resp = self._rpc_call(
             "blob_put",
             {
@@ -397,14 +442,27 @@ class WorkerComputeFabricRuntime:
 
         if not os.path.isfile(cache_path):
             resp = self._rpc_call("blob_get", {"sha256": sha}, timeout=60)
-            raw = base64.b64decode(str(resp.get("dataB64") or "").encode("ascii"))
-            actual = hashlib.sha256(raw).hexdigest()
-            if actual != sha:
-                raise RuntimeError(f"Blob integrity error (expected {sha[:12]}, got {actual[:12]})")
+            if resp.get("downloadUrl"):
+                source = _open_bucket_url("GET", resp["downloadUrl"])
+            else:
+                import io
+
+                source = io.BytesIO(base64.b64decode(str(resp.get("dataB64") or "").encode("ascii")))
             tmp_path = f"{cache_path}.{uuid.uuid4().hex[:6]}.tmp"
-            with open(tmp_path, "wb") as fh:
-                fh.write(raw)
-            os.replace(tmp_path, cache_path)
+            digest = hashlib.sha256()
+            try:
+                with source, open(tmp_path, "wb") as fh:
+                    for chunk in iter(lambda: source.read(1024 * 256), b""):
+                        digest.update(chunk)
+                        fh.write(chunk)
+                actual = digest.hexdigest()
+                if actual != sha:
+                    raise RuntimeError(f"Blob integrity error (expected {sha[:12]}, got {actual[:12]})")
+                os.replace(tmp_path, cache_path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                raise
 
         if as_bytes:
             with open(cache_path, "rb") as fh:
