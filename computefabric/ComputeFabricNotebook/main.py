@@ -1878,7 +1878,11 @@ def api_blobs_list():
 
 @app.route("/api/blobs/gc", methods=["POST"])
 def api_blobs_gc():
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({"status": "error", "error": "request body must be a JSON object"}), 400
     payload = {}
     if body.get("dryRun") is not None:
         if not isinstance(body.get("dryRun"), bool):
@@ -1888,8 +1892,15 @@ def api_blobs_gc():
     # Pass it through as absent so CommServer applies its default grace window.
     if body.get("olderThanHours") is not None:
         hours = body.get("olderThanHours")
-        if isinstance(hours, bool) or not isinstance(hours, (int, float)) or hours < 0:
-            return jsonify({"status": "error", "error": "olderThanHours must be a number >= 0"}), 400
+        if (
+            isinstance(hours, bool)
+            or not isinstance(hours, (int, float))
+            or not math.isfinite(hours)
+            or hours < 0
+        ):
+            return jsonify(
+                {"status": "error", "error": "olderThanHours must be a finite number >= 0"}
+            ), 400
         payload["olderThanHours"] = float(hours)
     return _proxy_comm("POST", "/blobs/gc", json_body=payload, timeout=120)
 

@@ -12,6 +12,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NB_DIR = os.path.join(REPO_ROOT, "ComputeFabricNotebook")
@@ -178,6 +179,8 @@ class TestBlobGarbageCollection(unittest.TestCase):
         after = self._gc_audit_events()
         self.assertEqual(len(after), before + 1, "real sweep did not write exactly one audit event")
         self.assertTrue(self._gc({"dryRun": False, "olderThanHours": 1})["auditLogged"])
+        # The ops audit view filters on ok/denied/error.
+        self.assertEqual(self._gc_audit_events()[0]["outcome"], "ok")
 
     def test_null_or_coerced_older_than_hours_keeps_the_grace_window(self):
         # null is what a client sends for "not set". It must not shrink the
@@ -188,8 +191,8 @@ class TestBlobGarbageCollection(unittest.TestCase):
         self.assertEqual(out["olderThanHours"], 24)
         self.assertTrue(os.path.exists(self._blob_path(sha)), "null dropped the grace window")
 
-        # Everything that is not a number is refused rather than coerced.
-        for value in ([], "abc", True, {}):
+        # Everything that is not a valid window is refused rather than coerced.
+        for value in ([], "abc", True, {}, -1, -0.5):
             with self.subTest(value=value):
                 sha = self._put_orphan(b"fresh payload " + repr(value).encode())
                 req = urllib.request.Request(
@@ -296,3 +299,46 @@ class TestBlobGcRbac(unittest.TestCase):
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
+
+class TestBlobGcProxyValidation(unittest.TestCase):
+    """The proxy rejects bodies the CommServer would only half-understand."""
+
+    def _client(self):
+        import main as nb_main
+
+        return nb_main, nb_main.app.test_client(), nb_main.NOTEBOOK_SESSION_TOKEN
+
+    def test_non_object_body_is_rejected(self):
+        _, client, token = self._client()
+        for body in ([], ["dryRun"], "text"):
+            with self.subTest(body=body):
+                resp = client.post(
+                    "/api/blobs/gc",
+                    json=body,
+                    headers={"X-CF-Notebook-Token": token},
+                )
+                self.assertEqual(resp.status_code, 400, resp.get_data(as_text=True))
+
+    def test_non_finite_or_negative_hours_are_rejected(self):
+        _, client, token = self._client()
+        for hours in (float("nan"), float("inf"), -1):
+            with self.subTest(hours=hours):
+                resp = client.post(
+                    "/api/blobs/gc",
+                    data=json.dumps({"olderThanHours": hours}),
+                    content_type="application/json",
+                    headers={"X-CF-Notebook-Token": token},
+                )
+                self.assertEqual(resp.status_code, 400, resp.get_data(as_text=True))
+
+    def test_null_hours_is_treated_as_not_set(self):
+        # A valid body reaches the CommServer; null must not become a 400 here.
+        nb_main, client, token = self._client()
+        with mock.patch.object(nb_main, "_proxy_comm", return_value=("ok", 200)) as proxy:
+            resp = client.post(
+                "/api/blobs/gc",
+                json={"dryRun": True, "olderThanHours": None},
+                headers={"X-CF-Notebook-Token": token},
+            )
+        self.assertNotEqual(resp.status_code, 400)
+        self.assertEqual(proxy.call_args.kwargs["json_body"], {"dryRun": True})

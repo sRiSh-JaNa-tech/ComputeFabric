@@ -3655,17 +3655,21 @@ app.post('/blobs/gc', authMiddleware, (req: Request, res: Response) => {
       res.status(400).json({ status: 'error', error: 'olderThanHours must be a number' });
       return;
     }
-    const olderThanHours =
-      typeof rawHours === 'number' && Number.isFinite(rawHours) && rawHours >= 0 ? rawHours : 24;
+    if (typeof rawHours === 'number' && (!Number.isFinite(rawHours) || rawHours < 0)) {
+      res.status(400).json({ status: 'error', error: 'olderThanHours must be a finite number >= 0' });
+      return;
+    }
+    const olderThanHours = typeof rawHours === 'number' ? rawHours : 24;
     const graceMs = olderThanHours * 3600 * 1000;
 
     const { blobs } = blobStore.listBlobs();
     const now = Date.now();
-    const indexed = blobs.map((b) => ({
+    // listBlobs() reads through getMeta(), which returns fallback metadata for a
+    // bare file with no .meta.json, so a half-written upload is in this list too.
+    const scanned = blobs.map((b) => ({
       sha256: String(b.sha256 || '').trim().toLowerCase(),
       sizeBytes: b.sizeBytes,
     }));
-    const scanned = [...indexed, ...blobStore.listUnindexedBlobs()];
 
     // Pass one: collect candidates, no writes at all. Dry runs stop here.
     const referenced = store.getReferencedBlobIds();
@@ -3728,7 +3732,8 @@ app.post('/blobs/gc', authMiddleware, (req: Request, res: Response) => {
         actor: 'cluster-token',
         role: 'unverified',
         action: 'blobs_gc',
-        outcome: 'success',
+        // The ops audit view filters on ok/denied/error, so this must be 'ok'.
+        outcome: 'ok',
         details: { deletedCount, reclaimedBytes, olderThanHours, sample: deleted },
       });
       auditLogged = true;
