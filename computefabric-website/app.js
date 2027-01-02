@@ -69,19 +69,46 @@
 
     // ── 4. Generic Scoped Tab Groups (Hero Install & Docs OS Tabs) ────────
     document.querySelectorAll('[data-tab-group]').forEach((group) => {
-        const btns = group.querySelectorAll('[data-tab-btn]');
+        const tabs = Array.from(group.querySelectorAll('[data-tab-btn]'));
         const panels = group.querySelectorAll('[data-tab-panel]');
-        btns.forEach((btn) => {
-            btn.addEventListener('click', () => {
-                const id = btn.dataset.tabBtn;
-                btns.forEach((b) => {
-                    const active = b.dataset.tabBtn === id;
-                    b.classList.toggle('active', active);
-                    b.setAttribute('aria-selected', String(active));
-                });
-                panels.forEach((p) => {
-                    p.classList.toggle('active', p.dataset.tabPanel === id);
-                });
+
+        function selectTab(tab) {
+            tabs.forEach((item) => {
+                const selected = item === tab;
+                item.classList.toggle('active', selected);
+                item.setAttribute('aria-selected', String(selected));
+                item.tabIndex = selected ? 0 : -1;
+            });
+            panels.forEach((panel) => {
+                const selected = panel.dataset.tabPanel === tab.dataset.tabBtn;
+                panel.classList.toggle('active', selected);
+                panel.hidden = !selected;
+            });
+        }
+
+        tabs.forEach((tab, index) => {
+            tab.addEventListener('click', () => selectTab(tab));
+            tab.addEventListener('keydown', (event) => {
+                let nextIndex;
+                switch (event.key) {
+                    case 'ArrowLeft':
+                        nextIndex = (index + tabs.length - 1) % tabs.length;
+                        break;
+                    case 'ArrowRight':
+                        nextIndex = (index + 1) % tabs.length;
+                        break;
+                    case 'Home':
+                        nextIndex = 0;
+                        break;
+                    case 'End':
+                        nextIndex = tabs.length - 1;
+                        break;
+                    default:
+                        return;
+                }
+                event.preventDefault();
+                selectTab(tabs[nextIndex]);
+                tabs[nextIndex].focus();
             });
         });
     });
